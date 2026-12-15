@@ -22,7 +22,7 @@ DJI T40 植保机 **RD2484R** 雷达的完整数据链路实现：一块 XCZU3EG
 ```
 protocol/PROTOCOL.md        板卡 ↔ 电脑 的 TCP 转发协议（帧格式、消息类型、命令）
 bridge/t40_bridge.py        板卡侧桥接程序（CAN + 雷达 UDP → TCP，命令翻译回 CAN/UDP）
-host/t40_cloud_view.py      0x00F0 点云实时显示（PPI 俯视图，四种数据源）
+host/t40_cloud_view.py      0x00F0 点云实时显示（三维旋转、单帧导出、录制回放与扇区快照）
 host/t40_gui.py             上位机控制台（PySide6 + pyqtgraph：转速/CAN/链路/延迟）
 host/radar_min.py           板卡侧最小雷达客户端（flight_pos 门控 + CAN 桥接）
 host/duml_v2.py             DUML v2 / 1E61 感知包解析
@@ -115,7 +115,7 @@ python host/t40_cloud_view.py                          # 点云（默认走板�
 **画面朝向默认是「整幅画面逆时针 180° + 方位逆时针」**：点云、121° 无数据扇区、
 前/后/左/右 标注一起转，所以 0°（正前方）默认落在画面下方；面板「旋转」改回 0°、
 勾掉「方位逆时针」就是老样子（0° 朝上、顺时针）。命令行走 `--rot 0 --cw`。
-四种数据源任选：
+数据源和录制示例：
 
 ```bash
 # 直接运行就是走板卡转发（默认 tcp://192.168.9.1:46000）
@@ -130,11 +130,38 @@ python host/t40_cloud_view.py --src pcap:capture.pcap --speed 2
 # 没有硬件时用合成数据看界面
 python host/t40_cloud_view.py --src demo
 
+# 选择离线文件，支持 .t40raw、.pcap 和扇区 .bin
+python host/t40_cloud_view.py --open
+
+# 连接已联网的板卡并录制到新文件（也可配合 --src udp://0.0.0.0:40204）
+python host/t40_cloud_view.py --no-wifi --record capture.t40raw
+python host/t40_cloud_view.py --src raw:capture.t40raw --speed 2 --once
+python host/t40_cloud_view.py --src sector:snapshot.bin
+
 # 不开界面，只验解码链路
 python host/t40_cloud_view.py --selftest capture.pcap
 ```
 
-界面直读的量：帧率、点/秒、本帧点数、累积圈数、c0 序号、**头校验和是否通过**、
+**查看高度与导出**　点「暂停」后可以在「投影」里切换俯视 X/Y、侧视 Y/Z、正视 X/Z 和三维正交投影。三维模式按住左键拖动旋转，红绿蓝轴依次为 X、Y、Z，用量程缩放。旋转三维视角或切换投影会清空历史，保留当前帧。X、Y 跟随画面旋转和方位设置，Z 为斜距乘俯仰角正弦，原点在雷达，未做地面或姿态校正。
+
+「导出当前帧 CSV / PLY / PCD」保存点击时已绘制的单帧，三维观察角度不改变导出坐标。PLY 和 PCD 使用 ASCII 格式，intensity 对应原始 c3，序号写入注释。CSV 列为 `x_m,y_m,z_m,c3,seq`。只保留绘制时达到幅度阈值且距离大于零的点，含量程窗口外的点。暂停时接收统计仍会更新，CSV 以画面帧号为准。头校验或数据校验失败的帧只计入失败数，不参与显示、累积、转速计算或导出。
+
+**数据边界**　这里使用 0x00F0。[另一套 Windows 实现的说明](https://github.com/6liunian/t40-radar-windows/blob/main/docs/DATA.md)区分了避障候选和另一条路径读取的扇区回波。后者的 360 个槽位不能直接当成 360 个已标定角度。显示空白无法证明空间无障碍物。
+
+**扇区快照**　仅离线读取已有文件，未接入实时扇区采集。按[参考布局](https://github.com/6liunian/t40-radar-windows/blob/main/radar_client/sector_cloud.py)检查 905400 字节文件（360 × 2515）。横轴为槽号，纵轴为斜距。蓝色表示槽内前 7 条，橙色表示其余记录。导出的槽号和记录号从零开始，编码器只保留低 10 位。无效距离会被计数并排除。当前仅用合成快照验证，无法据此判断固件兼容性、俯仰或真实高度。
+
+**录制和回放**　仅录实时源交给解码器的 UDP 载荷，包含校验失败包，不含板卡状态和命令。新文件以 ASCII `T40RAW1` 加换行开头，每包依次为小端 uint64 主机单调时钟纳秒、uint32 包长和原始字节。文件已存在会拒绝覆盖。暂停只冻结画面，录制和回放继续。默认循环回放，`--once` 播放一遍。按主机到达时间回放，不能用于传感器硬件对时。
+
+**Windows 打包**　在装好依赖和 PyInstaller 的独立 Python 环境中执行以下命令。完成后运行 `dist/T40Cloud/01-Sample-3D.cmd` 可离线体验，样本来自 Android 测试集，帧间隔人为设为 50 ms。
+
+```powershell
+python -m PyInstaller --onedir --windowed --name T40Cloud host/t40_cloud_view.py
+python host/prepare_windows_demo.py dist/T40Cloud
+```
+
+安装上位机依赖后，在仓库根目录运行 `python -m unittest discover -s tests -v`，可复用 Android 的 60 帧样本做离线测试。
+
+界面直读的量：帧率、点/秒、本帧点数、累积圈数、接收和画面帧序号、**校验结果与累计失败数**、
 **c5 反推的实测转速**、板卡 STATUS（uptime/CAN/radar_pkts/流量/dropped/wifi）。
 可调：量程（2–70 m）、幅度阈值 c3、累积圈数（0 = 只看当前圈）、画面旋转角度
 （0–359° 逆时针，默认 180°，带 0/90/180/270 快捷键）、方位顺/逆时针（默认逆时针）、

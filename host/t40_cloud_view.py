@@ -48,6 +48,12 @@ import zlib
 
 import numpy as np
 
+if __package__:
+    from . import cloud_io
+else:
+    import cloud_io
+
+
 # ----------------------------------------------------------------- 协议常量
 T40R_MAGIC = b"T40R"
 T40R_HDR = 24
@@ -561,6 +567,36 @@ class DemoSource(Source):
                 time.sleep(dt)
 
 
+class ReplaySource(Source):
+    name = "原始包回放"
+
+    def __init__(self, path, emit, speed, loop):
+        super().__init__(emit)
+        self.path, self.speed, self.loop = path, speed, loop
+
+    def run(self):
+        while self.running:
+            start = None
+            with open(self.path, "rb") as f:
+                for stamp, packet in cloud_io.read_packets(f):
+                    if start is None:
+                        start, first = time.monotonic(), stamp
+                    target = start + (stamp - first) / 1e9 / self.speed
+                    while self.running:
+                        remaining = target - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        time.sleep(min(remaining, 0.05))
+                    if not self.running:
+                        return
+                    self._emit(stamp, packet, "raw")
+            if start is None:
+                raise ValueError("录制文件没有数据包")
+            if not self.loop:
+                return
+            time.sleep(0.1)
+
+
 # ================================================================= 界面
 def make_window_class(args):
     from PySide6 import QtCore, QtGui, QtWidgets
@@ -591,6 +627,7 @@ def make_window_class(args):
         def __init__(self, spec):
             super().__init__()
             self.spec = spec
+            self.recording = None
             self.src = None
             self.can_cmd = False
             self._cmds = collections.deque()
@@ -607,6 +644,13 @@ def make_window_class(args):
             return out
 
         def _emit(self, ts, payload, who):
+            if self.recording is not None:
+                try:
+                    cloud_io.write_packet(self.recording, _now_ns(), payload)
+                except OSError as exc:
+                    self.note.emit("录制中止 " + str(exc))
+                    failed, self.recording = self.recording, None
+                    failed.close()
             d = payload if isinstance(payload, dict) else decode_00f0(payload)
             if d is not None:
                 self.frame.emit(d)
@@ -631,7 +675,16 @@ def make_window_class(args):
                 self.note.emit("数据源：" + self.src.name)
                 log("启动数据源 %s" % self.src.name)
                 self.src.running = True
-                self.src.run()
+                if getattr(args, "record", None):
+                    self.recording = open(args.record, "xb")
+                try:
+                    if self.recording is not None:
+                        self.recording.write(cloud_io.MAGIC)
+                        self.note.emit("正在录制 " + args.record)
+                    self.src.run()
+                finally:
+                    if self.recording is not None:
+                        self.recording.close()
                 self.note.emit("数据源已停止")
             except Exception:
                 import traceback
@@ -655,6 +708,8 @@ def make_window_class(args):
             s = TcpSource(host or "127.0.0.1", int(port or 46000), emit, take_cmds,
                           wifi=(None if getattr(args, "no_wifi", False)
                                 else (getattr(args, "wifi", "") or None)))
+        elif spec.startswith("raw:"):
+            s = ReplaySource(spec[4:], emit, args.speed, not args.once)
         elif spec.startswith("pcap:"):
             path = spec[5:]
             if not os.path.isabs(path):
@@ -668,10 +723,23 @@ def make_window_class(args):
         s.note = note
         return s
 
+    class OrbitBox(pg.ViewBox):
+        def __init__(self, owner):
+            super().__init__()
+            self.owner = owner
+
+        def mouseDragEvent(self, event, axis=None):
+            w = self.owner
+            if w.view.currentIndex() != 3 or event.button() != QtCore.Qt.LeftButton:
+                return super().mouseDragEvent(event, axis=axis)
+            event.accept()
+            delta = event.screenPos() - event.lastScreenPos()
+            w.orbit(delta.x(), delta.y())
+
     class Window(QtWidgets.QMainWindow):
         def __init__(self):
             super().__init__()
-            self.setWindowTitle("T40 雷达点云 — 实时")
+            self.setWindowTitle("T40 雷达点云 — " + args.src)
             self.resize(1380, 900)
             self.hist_chunks = []      # 历史点按块存：[{item,xs,ys,n,frames}]
             self.hist_pts = 0
@@ -687,16 +755,23 @@ def make_window_class(args):
             self.n_frame = 0
             self.seq = -1
             self.ok = True
+            self.offline = args.src.startswith(("raw:", "pcap:"))
+            self.playback_state = "回放中"
+            self.bad_frames = 0
+            self.snapshot = None
             self._cnt_frames = 0
             self._cnt_pts = 0
             self.fps = 0.0
             self.pps = 0.0
             self.n_total = 0
             self.t_last = 0.0
+            self.t_bad = 0.0
             self.link_ok = False
             self.last_err = "正在启动…"
             self.board_st = None
             self._build()
+            if args.src.startswith("raw:"):
+                self.view.setCurrentIndex(3)
             self.timer = QtCore.QTimer(self)
             self.timer.timeout.connect(self._tick)
             self.timer.start(500)
@@ -728,7 +803,8 @@ def make_window_class(args):
             lay = QtWidgets.QHBoxLayout()
             outer.addLayout(lay, 1)
 
-            self.pw = pg.PlotWidget()
+            self.yaw, self.pitch = 35., 25.
+            self.pw = pg.PlotWidget(viewBox=OrbitBox(self))
             self.pw.setAspectLocked(True)
             self.pw.setMouseEnabled(x=False, y=False)
             self.pw.hideAxis("left")
@@ -771,6 +847,10 @@ def make_window_class(args):
             self.sp_range.setValue(8.0)
             self.sp_range.setSuffix(" m")
             self.sp_range.valueChanged.connect(self._redraw)
+            self.view = QtWidgets.QComboBox()
+            self.view.addItems(["俯视 X/Y", "侧视 Y/Z", "正视 X/Z", "三维 · 左键旋转"])
+            self.view.currentIndexChanged.connect(self._change_view)
+            f1.addRow("投影", self.view)
             f1.addRow("量程", self.sp_range)
             self.sp_thr = QtWidgets.QSpinBox()
             self.sp_thr.setRange(0, 2000)
@@ -874,6 +954,10 @@ def make_window_class(args):
             b.clicked.connect(lambda: self._shot())
             hb.addWidget(b)
             pl.addWidget(g3)
+            self.export_btn = QtWidgets.QPushButton("导出当前帧 CSV / PLY / PCD")
+            self.export_btn.clicked.connect(self._export)
+            self.export_btn.setEnabled(False)
+            pl.addWidget(self.export_btn)
 
             self.info = QtWidgets.QPlainTextEdit()
             self.info.setReadOnly(True)
@@ -910,21 +994,27 @@ def make_window_class(args):
 
         # ---------------- 帧处理 ----------------
         def _on_frame(self, d):
+            self.ok = d.get("sum_ok", True)
+            if not self.ok:
+                self.t_bad = time.time()
+                self.bad_frames += 1
+                return
             self._cnt_frames += 1
             self.t_last = time.time()
             self.link_ok = True
             az, el, r, c3 = d["az"], d["el"], d["r"], d["c3"]
             self.seq = d.get("seq", -1)
-            self.ok = d.get("sum_ok", True)
             self.n_frame = d.get("n", 0)
             rp = rpm_from_c5(az, d["c5"])
             if rp:
                 self.rpm = rp if self.rpm == 0 else self.rpm * 0.9 + rp * 0.1
             if self.paused:
                 return
-            x, y, _ = points_xy(az, el, r, clockwise=self._cw(), rot=self._rot())
-            keep = c3 >= self.sp_thr.value()
-            x, y, c3 = x[keep], y[keep], c3[keep]
+            x, y, z = points_xy(az, el, r, clockwise=self._cw(), rot=self._rot())
+            keep = (c3 >= self.sp_thr.value()) & (r > 0)
+            xyz = x[keep], y[keep], z[keep]
+            c3 = c3[keep]
+            x, y = self._project(*xyz)
             self._cnt_pts += len(x)
             self.n_total += len(x)
             t_gui = time.perf_counter()
@@ -933,6 +1023,8 @@ def make_window_class(args):
             draw = (t_gui - self._t_draw) >= DRAW_MIN_DT
             if draw:
                 self._t_draw = t_gui
+                self.snapshot = (self.seq, xyz, c3)
+                self.export_btn.setEnabled(bool(len(c3)))
                 self._draw_current(x, y, c3)
             lim = int(self.sp_hist.value())
             if lim > 0:
@@ -940,6 +1032,44 @@ def make_window_class(args):
             elif self.hist_chunks:
                 self._hist_clear()
             self.gui_ms = (time.perf_counter() - t_gui) * 1e3
+
+        def _project(self, x, y, z):
+            if self.view.currentIndex() != 3:
+                return ((x, y), (y, z), (x, z))[self.view.currentIndex()]
+            a, b = np.radians([self.yaw, self.pitch])
+            right = x * np.cos(a) - y * np.sin(a)
+            forward = x * np.sin(a) + y * np.cos(a)
+            return right, forward * np.sin(b) + z * np.cos(b)
+
+        def orbit(self, dx, dy):
+            self.yaw = (self.yaw + dx * 0.5) % 360
+            self.pitch = np.clip(self.pitch + dy * 0.5, -90, 90)
+            self._change_view(3)
+
+        def _change_view(self, index):
+            self._hist_clear()
+            self._grid()
+            if self.snapshot is not None:
+                _, xyz, c3 = self.snapshot
+                self._draw_current(*self._project(*xyz), c3)
+
+        def _export(self):
+            if self.snapshot is None:
+                return
+            # 文件对话框打开期间，事件循环可能继续收帧。
+            seq, xyz, c3 = self.snapshot
+            fn, selected = QtWidgets.QFileDialog.getSaveFileName(
+                self, "导出当前帧", "t40_%05d" % seq, "CSV (*.csv);;PLY (*.ply);;PCD (*.pcd)")
+            if not fn:
+                return
+            try:
+                if not fn.lower().endswith((".csv", ".ply", ".pcd")):
+                    fn += {"PLY": ".ply", "PCD": ".pcd"}.get(selected[:3], ".csv")
+                cloud_io.export_points(fn, seq, xyz, c3)
+            except OSError as exc:
+                QtWidgets.QMessageBox.warning(self, "导出失败", str(exc))
+                return
+            self.statusBar().showMessage("已导出帧 %d，共 %d 点" % (seq, len(c3)), 5000)
 
         def _levels(self, c3):
             lo = float(self.sp_thr.value())
@@ -1018,6 +1148,30 @@ def make_window_class(args):
                 self.pw.removeItem(self.blind)
                 self.blind = None
             self.rings, self.ring_txt, self.spokes = [], [], []
+            view = self.view.currentIndex()
+            for label in (self.lbl_front, self.lbl_back, self.lbl_r, self.lbl_l):
+                label.setVisible(view == 0)
+            self.ck_blind.setEnabled(view == 0)
+            self.pw.showGrid(x=bool(view), y=bool(view))
+            for axis in ("bottom", "left"):
+                self.pw.showAxis(axis, bool(view))
+            if view == 3:
+                self.pw.setLabel("bottom", "左键旋转 · 方位 %.0f° / 仰角 %.0f°" %
+                                 (self.yaw, self.pitch), units="m")
+                self.pw.setLabel("left", "正交投影", units="m")
+                u, v = self._project(*(np.eye(3) * (R * 0.55)))
+                for i, color in enumerate(("#ff796d", "#73dc93", "#67bcff")):
+                    line = pg.PlotDataItem([0, u[i]], [0, v[i]], pen=pg.mkPen(color, width=2))
+                    label = pg.TextItem("XYZ"[i], color=color, anchor=(0.5, 0.5))
+                    label.setPos(u[i] * 1.08, v[i] * 1.08)
+                    for item in (line, label):
+                        self.spokes.append(item)
+                        self.pw.addItem(item)
+                return
+            if view:
+                self.pw.setLabel("bottom", "Y" if view == 1 else "X", units="m")
+                self.pw.setLabel("left", "Z", units="m")
+                return
             step = 1 if R <= 10 else 5 if R <= 30 else 10
             g = np.linspace(0, 2 * np.pi, 181)
             for rr in np.arange(step, R + 1e-9, step):
@@ -1064,6 +1218,8 @@ def make_window_class(args):
             self._grid()
 
         def _clear(self, *a):
+            self.snapshot = None
+            self.export_btn.setEnabled(False)
             self._hist_clear()
             self.n_total = 0
             self.cur_item.setData(x=np.zeros(0), y=np.zeros(0), brush=[])
@@ -1087,6 +1243,11 @@ def make_window_class(args):
             self.banner.setText(text)
 
         def _note(self, text):
+            if self.offline:
+                if text == "数据源已停止":
+                    self.playback_state = "回放结束"
+                elif "异常" in text or "失败" in text:
+                    self.playback_state = text
             if text.startswith("已连上"):
                 self.link_ok = True
                 self.t_status = 0.0        # 新连接重新计时
@@ -1094,8 +1255,7 @@ def make_window_class(args):
                 self._warned_status = False
             elif "失败" in text or "断开" in text or "异常" in text:
                 self.link_ok = False
-                if "数据源" not in text:
-                    self.last_err = text
+                self.last_err = text
             if text.startswith("数据源："):
                 self.statusBar().showMessage(text)
             else:
@@ -1139,6 +1299,12 @@ def make_window_class(args):
         def _watchdog(self):
             now = time.time()
             st = self.board_st
+            if self.offline:
+                failed = "异常" in self.playback_state or "失败" in self.playback_state
+                self._banner("err" if failed else "idle",
+                             "%s · 最新有效帧 %d · 校验失败 %d" %
+                             (self.playback_state, self.seq, self.bad_frames))
+                return
             if not self.link_ok:
                 self._banner("err", "✖ %s" % self.last_err)
                 return
@@ -1174,6 +1340,9 @@ def make_window_class(args):
                 self._banner("warn",
                              "已连板卡，但板卡看不到雷达（wifi_connected=0）——雷达没上电/"
                              "没关联上板卡的 radar_wifi。板卡：radar_pkts=%d" % st["radar_pkts"])
+                return
+            if not self.ok and now - self.t_bad < 3:
+                self._banner("warn", "最近一帧校验失败，累计丢弃 %d 帧" % self.bad_frames)
                 return
             if self.t_last == 0:
                 # 还没解出任何 0x00F0：分清是"雷达没出点"还是"板卡→电脑在丢包"
@@ -1231,8 +1400,8 @@ def make_window_class(args):
                 "累计点数  %7d\n"
                 "累积圈数  %3d / %d\n"
                 "累积点数  %6d / %d\n"
-                "c0 序号   %5d\n"
-                "校验和    %s\n"
+                "接收/画面 %5d / %5d\n"
+                "校验和    %s  累计失败 %d\n"
                 "实测转速  %4.0f rpm\n"
                 "设定转速  %4d rpm\n"
                 "量程      %4.0f m\n"
@@ -1242,7 +1411,8 @@ def make_window_class(args):
                 % (self.fps, self.pps, self.n_frame, self.n_total,
                    self.hist_frames, self.sp_hist.value(),
                    self.hist_pts, MAX_HIST_PTS,
-                   self.seq, "OK" if self.ok else "FAIL", self.rpm,
+                   self.seq, self.snapshot[0] if self.snapshot is not None else -1,
+                   "OK" if self.ok else "FAIL", self.bad_frames, self.rpm,
                    self.sp_rpm.value(), self.sp_range.value(), self.gui_ms,
                    board_txt, LOG_PATH))
 
@@ -1302,7 +1472,7 @@ def selftest(path):
     t0 = time.time()
     for _ts, data in pkts:
         d = decode_00f0(data)
-        if d is None:
+        if d is None or not d["sum_ok"]:
             bad += 1
             continue
         good += 1
@@ -1315,7 +1485,7 @@ def selftest(path):
         x, y, _ = points_xy(d["az"], d["el"], d["r"])
         assert np.isfinite(x).all() and np.isfinite(y).all()
     dt = time.time() - t0
-    print("  UDP 数据报 %d，0x00F0 %d 帧，其它 %d" % (len(pkts), good, bad))
+    print("  UDP 数据报 %d，0x00F0 %d 帧，其它或校验失败 %d" % (len(pkts), good, bad))
     print("  记录 %d 条，每帧 %.1f 条（%d…%d）"
           % (pts, pts / max(good, 1), min(ns) if ns else 0, max(ns) if ns else 0))
     if seqs:
@@ -1326,25 +1496,33 @@ def selftest(path):
               % tuple(np.percentile(rpms, [10, 50, 90])))
     print("  纯 Python 解码 %.0f 帧/s、%.0f 点/s，耗时 %.2f s"
           % (good / dt, pts / dt, dt))
+    if not good:
+        raise SystemExit("自检失败，没有校验通过的 0x00F0 帧")
     print("  自检通过")
 
 
 def main():
     ap = argparse.ArgumentParser(description="T40 雷达 0x00F0 点云实时显示")
     ap.add_argument("--src", default="tcp://192.168.9.1:46000",
-                    help="tcp://host:port（默认板卡）| udp://bind:port | pcap:file | demo")
+                    help="tcp://host:port（默认板卡）| udp://bind:port | pcap:file | raw:file | sector:file | demo")
     ap.add_argument("--wifi", default="t40_link",
                     help="连不上板卡时自动加入的 WiFi（默认 t40_link，空串关闭）")
     ap.add_argument("--no-wifi", action="store_true", help="不要在连不上时自动切 WiFi")
-    ap.add_argument("--speed", type=float, default=1.0, help="pcap 回放倍速")
-    ap.add_argument("--once", action="store_true", help="pcap 只放一遍")
+    ap.add_argument("--speed", type=float, default=1.0, help="pcap / raw 回放倍速")
+    ap.add_argument("--once", action="store_true", help="pcap / raw 只放一遍")
     ap.add_argument("--yes", action="store_true", help="改转速/马达前不再弹确认")
     ap.add_argument("--rot", type=int, default=ROT_DEFAULT,
                     help="画面逆时针旋转角度（默认 %d°，180=整幅画面倒过来）" % ROT_DEFAULT)
     ap.add_argument("--cw", action="store_true", default=not CCW_DEFAULT,
                     help="方位顺时针（默认逆时针）")
     ap.add_argument("--selftest", metavar="PCAP", help="不开界面，只跑解码链路")
+    ap.add_argument("--open", action="store_true", help="选择离线录制或扇区快照")
+    ap.add_argument("--record", metavar="FILE", help="将 TCP/UDP 原始雷达包录到新文件")
     args = ap.parse_args()
+    if args.record and (args.open or not args.src.startswith(("tcp://", "udp://"))):
+        ap.error("--record 仅支持实时 TCP 或 UDP 数据源")
+    if not np.isfinite(args.speed) or args.speed <= 0:
+        ap.error("--speed 必须为正数")
     args.ccw = not args.cw            # 面板「方位逆时针」的初值
 
     log("=== 启动 argv=%s" % " ".join(sys.argv[1:]))
@@ -1376,7 +1554,17 @@ def main():
                        "Noto Sans CJK JP", "sans-serif"])
         f.setPointSize(9)
         app.setFont(f)
-        win = make_window_class(args)()
+        if args.open:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                None, "打开离线数据", "", "T40 数据 (*.t40raw *.bin *.pcap)")
+            if not path:
+                return 0
+            prefix = {".bin": "sector:", ".pcap": "pcap:"}.get(os.path.splitext(path)[1].lower(), "raw:")
+            args.src = prefix + path
+        if args.src.startswith("sector:"):
+            win = cloud_io.sector_window(args.src[7:])
+        else:
+            win = make_window_class(args)()
         win.show()
     except Exception:
         import traceback
