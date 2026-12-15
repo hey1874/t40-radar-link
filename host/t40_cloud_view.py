@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import csv
 import locale
 import os
 import struct
@@ -687,12 +688,15 @@ def make_window_class(args):
             self.n_frame = 0
             self.seq = -1
             self.ok = True
+            self.bad_frames = 0
+            self.snapshot = None
             self._cnt_frames = 0
             self._cnt_pts = 0
             self.fps = 0.0
             self.pps = 0.0
             self.n_total = 0
             self.t_last = 0.0
+            self.t_bad = 0.0
             self.link_ok = False
             self.last_err = "正在启动…"
             self.board_st = None
@@ -771,6 +775,10 @@ def make_window_class(args):
             self.sp_range.setValue(8.0)
             self.sp_range.setSuffix(" m")
             self.sp_range.valueChanged.connect(self._redraw)
+            self.view = QtWidgets.QComboBox()
+            self.view.addItems(["俯视 X/Y", "侧视 Y/Z", "正视 X/Z"])
+            self.view.currentIndexChanged.connect(self._change_view)
+            f1.addRow("投影", self.view)
             f1.addRow("量程", self.sp_range)
             self.sp_thr = QtWidgets.QSpinBox()
             self.sp_thr.setRange(0, 2000)
@@ -874,6 +882,10 @@ def make_window_class(args):
             b.clicked.connect(lambda: self._shot())
             hb.addWidget(b)
             pl.addWidget(g3)
+            self.export_btn = QtWidgets.QPushButton("导出当前帧 XYZ（CSV）")
+            self.export_btn.clicked.connect(self._export)
+            self.export_btn.setEnabled(False)
+            pl.addWidget(self.export_btn)
 
             self.info = QtWidgets.QPlainTextEdit()
             self.info.setReadOnly(True)
@@ -910,21 +922,27 @@ def make_window_class(args):
 
         # ---------------- 帧处理 ----------------
         def _on_frame(self, d):
+            self.ok = d.get("sum_ok", True)
+            if not self.ok:
+                self.t_bad = time.time()
+                self.bad_frames += 1
+                return
             self._cnt_frames += 1
             self.t_last = time.time()
             self.link_ok = True
             az, el, r, c3 = d["az"], d["el"], d["r"], d["c3"]
             self.seq = d.get("seq", -1)
-            self.ok = d.get("sum_ok", True)
             self.n_frame = d.get("n", 0)
             rp = rpm_from_c5(az, d["c5"])
             if rp:
                 self.rpm = rp if self.rpm == 0 else self.rpm * 0.9 + rp * 0.1
             if self.paused:
                 return
-            x, y, _ = points_xy(az, el, r, clockwise=self._cw(), rot=self._rot())
-            keep = c3 >= self.sp_thr.value()
-            x, y, c3 = x[keep], y[keep], c3[keep]
+            x, y, z = points_xy(az, el, r, clockwise=self._cw(), rot=self._rot())
+            keep = (c3 >= self.sp_thr.value()) & (r > 0)
+            xyz = x[keep], y[keep], z[keep]
+            c3 = c3[keep]
+            x, y = self._project(*xyz)
             self._cnt_pts += len(x)
             self.n_total += len(x)
             t_gui = time.perf_counter()
@@ -933,6 +951,8 @@ def make_window_class(args):
             draw = (t_gui - self._t_draw) >= DRAW_MIN_DT
             if draw:
                 self._t_draw = t_gui
+                self.snapshot = (self.seq, xyz, c3)
+                self.export_btn.setEnabled(bool(len(c3)))
                 self._draw_current(x, y, c3)
             lim = int(self.sp_hist.value())
             if lim > 0:
@@ -940,6 +960,36 @@ def make_window_class(args):
             elif self.hist_chunks:
                 self._hist_clear()
             self.gui_ms = (time.perf_counter() - t_gui) * 1e3
+
+        def _project(self, x, y, z):
+            return ((x, y), (y, z), (x, z))[self.view.currentIndex()]
+
+        def _change_view(self, index):
+            self._hist_clear()
+            self._grid()
+            if self.snapshot is not None:
+                _, xyz, c3 = self.snapshot
+                self._draw_current(*self._project(*xyz), c3)
+
+        def _export(self):
+            if self.snapshot is None:
+                return
+            # 文件对话框打开期间，事件循环可能继续收帧。
+            seq, xyz, c3 = self.snapshot
+            fn, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self, "导出当前帧", "t40_%05d.csv" % seq, "CSV (*.csv)")
+            if not fn:
+                return
+            try:
+                with open(fn, "w", newline="", encoding="utf-8") as out:
+                    writer = csv.writer(out)
+                    writer.writerow(("x_m", "y_m", "z_m", "c3", "seq"))
+                    for x, y, z, strength in zip(*xyz, c3):
+                        writer.writerow((x, y, z, strength, seq))
+            except OSError as exc:
+                QtWidgets.QMessageBox.warning(self, "导出失败", str(exc))
+                return
+            self.statusBar().showMessage("已导出帧 %d，共 %d 点" % (seq, len(c3)), 5000)
 
         def _levels(self, c3):
             lo = float(self.sp_thr.value())
@@ -1018,6 +1068,17 @@ def make_window_class(args):
                 self.pw.removeItem(self.blind)
                 self.blind = None
             self.rings, self.ring_txt, self.spokes = [], [], []
+            view = self.view.currentIndex()
+            for label in (self.lbl_front, self.lbl_back, self.lbl_r, self.lbl_l):
+                label.setVisible(view == 0)
+            self.ck_blind.setEnabled(view == 0)
+            self.pw.showGrid(x=bool(view), y=bool(view))
+            for axis in ("bottom", "left"):
+                self.pw.showAxis(axis, bool(view))
+            if view:
+                self.pw.setLabel("bottom", "Y" if view == 1 else "X", units="m")
+                self.pw.setLabel("left", "Z", units="m")
+                return
             step = 1 if R <= 10 else 5 if R <= 30 else 10
             g = np.linspace(0, 2 * np.pi, 181)
             for rr in np.arange(step, R + 1e-9, step):
@@ -1064,6 +1125,8 @@ def make_window_class(args):
             self._grid()
 
         def _clear(self, *a):
+            self.snapshot = None
+            self.export_btn.setEnabled(False)
             self._hist_clear()
             self.n_total = 0
             self.cur_item.setData(x=np.zeros(0), y=np.zeros(0), brush=[])
@@ -1175,6 +1238,9 @@ def make_window_class(args):
                              "已连板卡，但板卡看不到雷达（wifi_connected=0）——雷达没上电/"
                              "没关联上板卡的 radar_wifi。板卡：radar_pkts=%d" % st["radar_pkts"])
                 return
+            if not self.ok and now - self.t_bad < 3:
+                self._banner("warn", "最近一帧校验失败，累计丢弃 %d 帧" % self.bad_frames)
+                return
             if self.t_last == 0:
                 # 还没解出任何 0x00F0：分清是"雷达没出点"还是"板卡→电脑在丢包"
                 grew = 0
@@ -1231,8 +1297,8 @@ def make_window_class(args):
                 "累计点数  %7d\n"
                 "累积圈数  %3d / %d\n"
                 "累积点数  %6d / %d\n"
-                "c0 序号   %5d\n"
-                "校验和    %s\n"
+                "接收/画面 %5d / %5d\n"
+                "校验和    %s  累计失败 %d\n"
                 "实测转速  %4.0f rpm\n"
                 "设定转速  %4d rpm\n"
                 "量程      %4.0f m\n"
@@ -1242,7 +1308,8 @@ def make_window_class(args):
                 % (self.fps, self.pps, self.n_frame, self.n_total,
                    self.hist_frames, self.sp_hist.value(),
                    self.hist_pts, MAX_HIST_PTS,
-                   self.seq, "OK" if self.ok else "FAIL", self.rpm,
+                   self.seq, self.snapshot[0] if self.snapshot is not None else -1,
+                   "OK" if self.ok else "FAIL", self.bad_frames, self.rpm,
                    self.sp_rpm.value(), self.sp_range.value(), self.gui_ms,
                    board_txt, LOG_PATH))
 
@@ -1302,7 +1369,7 @@ def selftest(path):
     t0 = time.time()
     for _ts, data in pkts:
         d = decode_00f0(data)
-        if d is None:
+        if d is None or not d["sum_ok"]:
             bad += 1
             continue
         good += 1
@@ -1315,7 +1382,7 @@ def selftest(path):
         x, y, _ = points_xy(d["az"], d["el"], d["r"])
         assert np.isfinite(x).all() and np.isfinite(y).all()
     dt = time.time() - t0
-    print("  UDP 数据报 %d，0x00F0 %d 帧，其它 %d" % (len(pkts), good, bad))
+    print("  UDP 数据报 %d，0x00F0 %d 帧，其它或校验失败 %d" % (len(pkts), good, bad))
     print("  记录 %d 条，每帧 %.1f 条（%d…%d）"
           % (pts, pts / max(good, 1), min(ns) if ns else 0, max(ns) if ns else 0))
     if seqs:
@@ -1326,6 +1393,8 @@ def selftest(path):
               % tuple(np.percentile(rpms, [10, 50, 90])))
     print("  纯 Python 解码 %.0f 帧/s、%.0f 点/s，耗时 %.2f s"
           % (good / dt, pts / dt, dt))
+    if not good:
+        raise SystemExit("自检失败，没有校验通过的 0x00F0 帧")
     print("  自检通过")
 
 

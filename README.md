@@ -22,7 +22,7 @@ DJI T40 植保机 **RD2484R** 雷达的完整数据链路实现：一块 XCZU3EG
 ```
 protocol/PROTOCOL.md        板卡 ↔ 电脑 的 TCP 转发协议（帧格式、消息类型、命令）
 bridge/t40_bridge.py        板卡侧桥接程序（CAN + 雷达 UDP → TCP，命令翻译回 CAN/UDP）
-host/t40_cloud_view.py      0x00F0 点云实时显示（PPI 俯视图，四种数据源）
+host/t40_cloud_view.py      0x00F0 点云实时显示（俯视、侧视、正视和单帧 CSV，四种数据源）
 host/t40_gui.py             上位机控制台（PySide6 + pyqtgraph：转速/CAN/链路/延迟）
 host/radar_min.py           板卡侧最小雷达客户端（flight_pos 门控 + CAN 桥接）
 host/duml_v2.py             DUML v2 / 1E61 感知包解析
@@ -134,7 +134,15 @@ python host/t40_cloud_view.py --src demo
 python host/t40_cloud_view.py --selftest capture.pcap
 ```
 
-界面直读的量：帧率、点/秒、本帧点数、累积圈数、c0 序号、**头校验和是否通过**、
+**查看高度与导出**　点「暂停」后可以在「投影」里切换俯视 X/Y、侧视 Y/Z 和正视 X/Z。切换投影会清空历史，保留当前帧。X、Y 跟随画面旋转和方位设置，Z 为斜距乘俯仰角正弦，原点在雷达，未做地面或姿态校正。
+
+「导出当前帧 XYZ（CSV）」保存点击时已绘制的单帧，列为 `x_m,y_m,z_m,c3,seq`。只保留绘制时达到幅度阈值且距离大于零的点，含量程窗口外的点。暂停时接收统计仍会更新，CSV 以画面帧号为准。头校验或数据校验失败的帧只计入失败数，不参与显示、累积、转速计算或导出。
+
+**数据边界**　这里使用 0x00F0。[另一套 Windows 实现的说明](https://github.com/6liunian/t40-radar-windows/blob/main/docs/DATA.md)区分了避障候选和另一条路径读取的扇区回波。后者的 360 个槽位不能直接当成 360 个已标定角度。本工具未接入该路径，显示空白也无法证明空间无障碍物。
+
+安装上位机依赖后，在仓库根目录运行 `python -m unittest discover -s tests -v`，可复用 Android 的 60 帧样本做离线测试。
+
+界面直读的量：帧率、点/秒、本帧点数、累积圈数、接收和画面帧序号、**校验结果与累计失败数**、
 **c5 反推的实测转速**、板卡 STATUS（uptime/CAN/radar_pkts/流量/dropped/wifi）。
 可调：量程（2–70 m）、幅度阈值 c3、累积圈数（0 = 只看当前圈）、画面旋转角度
 （0–359° 逆时针，默认 180°，带 0/90/180/270 快捷键）、方位顺/逆时针（默认逆时针）、
