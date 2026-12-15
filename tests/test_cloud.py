@@ -91,3 +91,16 @@ class CloudTest(unittest.TestCase):
         w._clear()
         self.assertIsNone(w.snapshot)
         self.assertFalse(w.export_btn.isEnabled())
+
+    def test_orbit_does_not_rotate_export(self):
+        w = self.win
+        w._on_frame(cloud.decode_00f0(next(packets())))
+        snapshot = w.snapshot
+        x, y, z = snapshot[1]
+        w.view.setCurrentIndex(3)
+        w.orbit(-2 * w.yaw, -2 * w.pitch)
+        np.testing.assert_allclose(w.cur_item.getData(), (x, z))
+        w.orbit(0, 180)
+        np.testing.assert_allclose(w.cur_item.getData(), (x, y), atol=1e-10)
+        self.assertIs(w.snapshot, snapshot)
+        self.assertEqual(w.hist_pts, 0)

@@ -11,6 +11,7 @@ env/
 t40_cloud_view.log
 *.pcap
 *.pcapng
+*.t40raw
 /tmp/
 
 # 本地工作数据
