@@ -113,6 +113,7 @@ class NetThread(QtCore.QThread):
         self.port = port
         self.sock = None
         self.running = False
+        self.ready = False
         self.txq = collections.deque()
         self.lock = QtCore.QMutex()
 
@@ -142,6 +143,7 @@ class NetThread(QtCore.QThread):
                     self.sock.sendall(b)
                 except Exception:
                     self.running = False
+                    self.connected.emit(False, "发送失败")
                     break
             # 心跳
             t = time.time()
@@ -151,12 +153,17 @@ class NetThread(QtCore.QThread):
                     self.sock.sendall(encode_frame(T_HEARTBEAT, struct.pack("<I", int(t) & 0xFFFFFFFF)))
                 except Exception:
                     self.running = False
+                    self.connected.emit(False, "发送失败")
                     break
             # 接收
             try:
                 data = self.sock.recv(65536)
-            except Exception:
+            except socket.timeout:
                 continue
+            except OSError as exc:
+                self.connected.emit(False, str(exc))
+                self.running = False
+                break
             if not data:
                 self.connected.emit(False, "对端关闭连接")
                 self.running = False
@@ -167,11 +174,17 @@ class NetThread(QtCore.QThread):
                     buf.clear()
                     break
                 n = struct.unpack_from("<I", buf, 20)[0]
+                if n > 65536:
+                    self.running = False
+                    self.connected.emit(False, "帧长度异常")
+                    break
                 if len(buf) < HDR + n + 4:
                     break
                 body = bytes(buf[4:HDR + n])
                 crc = struct.unpack_from("<I", buf, HDR + n)[0]
                 if (zlib.crc32(body) & 0xFFFFFFFF) == crc:
+                    if buf[5] == 1 and n:
+                        self.ready = bool(buf[HDR + n - 1] & 8)
                     self.frame_in.emit(buf[5], bytes(buf[HDR:HDR + n]),
                                        struct.unpack_from("<Q", buf, 12)[0])
                 del buf[0:HDR + n + 4]
@@ -374,7 +387,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def toggle_conn(self):
         if self.net and self.net.running:
             self.net.stop()
-            self.net.wait(1500)
+            self.net.wait()
             self.net = None
             self.btn_conn.setText("连接")
             self._set_state(False, "未连接")
@@ -406,11 +419,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # -------------------------------------------------- 命令
     def cmd(self, op, args=b""):
-        if not (self.net and self.net.running):
-            self._log("未连接，命令未发送")
+        if not (self.net and self.net.running and self.net.ready):
+            self._log("未连接或只读，命令未发送")
             return
         self.net.send(encode_frame(T_CMD, bytes([op]) + args))
-        self._log("下发命令 op=0x%02X args=%s" % (op, args.hex()))
+        self._log("命令排队 op=0x%02X args=%s" % (op, args.hex()))
 
     def cmd_set_rpm(self):
         self.cmd(OP_SET_RPM, struct.pack("<H", self.sp_rpm.value()))
@@ -560,7 +573,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def closeEvent(self, ev):
         if self.net:
             self.net.stop()
-            self.net.wait(1000)
+            self.net.wait()
         super().closeEvent(ev)
 
 

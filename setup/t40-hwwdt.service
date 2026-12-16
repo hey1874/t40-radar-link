@@ -15,7 +15,7 @@ Type=simple
 # 新的那份就永远起不来（踩过）。正常运行时 systemd 不会动它，
 # 停止服务=解除保护，这正是我们想要的语义。
 TimeoutStopSec=10
-ExecStart=/bin/sh /root/40-hw-wdt.sh
+ExecStart=/bin/sh /root/autostart/40-hw-wdt.sh service
 # on-failure 而不是 always：外壳在"已解除保护"（/root/hw_wdt.disarmed）时会 exit 0，
 # 用 always 会每 3 秒拉起一次、无限刷日志。
 Restart=on-failure

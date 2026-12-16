@@ -22,6 +22,7 @@
 # ---------------------------------------------------------------------------
 set -u
 
+[ ! -f /root/t40.env ] || . /root/t40.env
 IF_RADAR=${IF_RADAR:-wlx00037f2044d2}
 HUB_VIDPID=${HUB_VIDPID:-05e3:0610}
 DEV_VID=${DEV_VID:-0cf3}

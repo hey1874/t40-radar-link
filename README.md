@@ -43,11 +43,19 @@ skills/t40-radar-reverse/   逆向过程与结论（SKILL.md + 四份详细报�
 板卡侧代码全部是**纯标准库**，板上 Python 3.6 就能跑（不要用 3.8+ 语法）。
 电脑侧需要 `pip install -r host/requirements.txt`（numpy / PySide6 / pyqtgraph）。
 
+## 1.1 使用入口
+
+- [Windows 直连、驱动检查与实机验收](docs/WINDOWS.md)
+- [24 针母座、接线核验与供电限制](docs/WIRING.md)
+- [审查修复、板卡权限与验证范围](docs/VALIDATION.md)
+
+**升级请同步更新桥接和客户端**。默认只读，启动脚本不下发转速或使能。只读模式下若雷达未主动出点，窗口会持续等待。Windows 可选直连，macOS 继续使用板卡 TCP 或离线模式。
+
 ## 硬件连接
 
 ```
-雷达 Type-C (15V 供电)
-  ├── CAN_H/CAN_L  → 板卡 44 针扩展口 (PS CAN1 = can0, 1 Mbps)
+雷达自定义 Type-C（额定供电待核实）
+  ├── CAN_H/CAN_L  → 板卡 CAN 收发器总线侧（针号按板卡版本核对，1 Mbps）
   └── USB D+/D-    → 板卡 USB hub  (雷达自己的 AR1021x，作为 AP 网卡)
 
 板卡 MT7612U ──WiFi "t40_link" (2.4G ch6)── 电脑
@@ -69,13 +77,15 @@ cp setup/hostapd_radar.conf /root/ap_1021.conf
 cp setup/hostapd_t40link.conf /root/hostapd_t40link.conf
 mkdir -p /root/autostart && cp setup/autostart/*.sh /root/autostart/
 cp setup/t40-*.service /etc/systemd/system/
-systemctl enable --now t40-link.service t40-radarwd.service t40-hwwdt.service
+cp -n setup/t40.env.example /root/t40.env
+# 先修改网卡名、密码及当地无线参数，确认 flock 可用，再启动
+systemctl daemon-reload
+# systemctl enable --now t40-link.service t40-radarwd.service t40-hwwdt.service
 ```
 
 两个 hostapd 模板里的 `interface=CHANGEME` 要换成实际网卡名（`ip link` 看 `wlx*`），
 `hostapd_t40link.conf` 的 `wpa_passphrase` 也要改。网卡名由 USB 网卡 MAC 决定，
-换板子/换网卡时 `setup/start_all.sh` 顶部的 `IF_RADAR` / `IF_LINK` 一起改，
-桥接的 `--wifi` 参数同理。
+换板时同步修改 `/root/t40.env` 和两份 hostapd 配置。主动控制模式见 [权限说明](docs/VALIDATION.md)。
 
 **前置条件（仓库里不含，得自己准备）**：
 
@@ -95,7 +105,7 @@ ip addr add 192.168.8.1/24 dev wlx00037f2044d2
 hostapd -B /root/ap_1021.conf
 
 # 2. 起桥接
-python3 /root/t40_bridge.py
+python3 /root/t40_bridge.py --bind 192.168.9.1   # 先配置管理口地址
 
 # 或者一步到位（含 CAN、电脑链路 AP、dnsmasq、看门狗）
 sh /root/start_all.sh
@@ -105,6 +115,7 @@ sh /root/start_all.sh
 
 ```bash
 pip install -r host/requirements.txt
+# 两个客户端任选一个，板卡同时服务一个连接
 python host/t40_gui.py --host 192.168.9.1 --auto      # 控制台
 python host/t40_cloud_view.py                          # 点云（默认走板卡转发）
 ```
@@ -155,7 +166,7 @@ python host/t40_cloud_view.py --selftest capture.pcap
 **Windows 打包**　在装好依赖和 PyInstaller 的独立 Python 环境中执行以下命令。完成后运行 `dist/T40Cloud/01-Sample-3D.cmd` 可离线体验，样本来自 Android 测试集，帧间隔人为设为 50 ms。
 
 ```powershell
-python -m PyInstaller --onedir --windowed --name T40Cloud host/t40_cloud_view.py
+python -m PyInstaller --onedir --windowed --hidden-import can.interfaces.pcan --name T40Cloud host/t40_cloud_view.py
 python host/prepare_windows_demo.py dist/T40Cloud
 ```
 
@@ -214,7 +225,7 @@ python host/prepare_windows_demo.py dist/T40Cloud
 
 `android/` 是把上面这套点云显示**用原生 Kotlin 重写**的安卓 App（不是把 PySide6 打包进手机：
 PySide6 没有官方 Android 轮子，Qt for Android 得自己交叉编译 Qt + PySide6 + pyqtgraph + numpy，
-实际走不通）。预编译包 `android/dist/t40radar-1.0.apk`（709 KB，debug 签名）可以直接装。
+实际走不通）。旧包 `android/dist/t40radar-1.0.apk` 不含本次修复，请使用 1.1。
 
 用法：手机连板卡的 `t40_link`（WPA2，密码见 `setup/hostapd_t40link.conf`，发布包里是
 `CHANGEME_PASSWORD`），打开 App 点「连接」就连 `192.168.9.1:46000`；没有硬件时点「演示」，
@@ -255,7 +266,7 @@ android/app/src/main/java/com/t40/radar/
 | 雷达 SSH | `ssh -p 107 -oHostKeyAlgorithms=+ssh-dss root@192.168.8.2`（root/root） |
 | CAN | 1 Mbps，ESC→主机 ID `0x0A3`，主机→ESC `0x0A2` |
 | 转发 | TCP `46000` |
-| 默认转速 | **1200 rpm**（`start_all.sh` 里的 `RPM=`，上位机可改） |
+| 默认转速 | 启动不设置转速，以下为历史测试 |
 
 ## 转发协议
 
@@ -300,7 +311,7 @@ android/app/src/main/java/com/t40/radar/
 | 1500 | 80.9 | 55.4 | 183 | 7.3 | 40 ms |
 | 1800 | 97.1 | **66.5** | 160 | 5.3 | **33 ms** |
 
-1200 是拐点（帧率 +29%、点数 -11%），所以设成默认。想要点云更密就降到 900，
+1200 是拐点（帧率 +29%、点数 -11%），曾用于测试。想要点云更密就降到 900，
 想要刷新最快就上 1800（点数受场景影响很大，换场景要复测）。
 
 ## 0x00F0 记录格式（从固件解出并逐帧验证）

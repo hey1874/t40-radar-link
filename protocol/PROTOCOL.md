@@ -1,3 +1,7 @@
+## 1.1 权限变更
+
+下文保留旧版消息编号供兼容排查。1.1 按 HELLO 最末字节 bit3 允许操作，旧板卡未声明该位时新客户端只读。默认仅允许 PING。启用本地控制后另允许 SET_STREAM、SET_RPM（小端两字节 0–1800）、STOP、MOTOR_ENABLE、MOTOR_DISABLE（后三者不带参数）。RAW_CAN、RAW_DUML 和 HMS 不开放。板卡 ACK 只确认本地提交，核实动作需查看设备反馈。TCP 自身不加密，控制使用 SSH 隧道，详见 [部署说明](../docs/VALIDATION.md)。
+
 # T40 雷达数据链路协议（板卡 ↔ 电脑）
 
 **版本**：1.0
@@ -80,7 +84,7 @@ CRC32 用标准 IEEE 802.3 多项式 `0xEDB88320`（等价于 `zlib.crc32`），
 3   …   fw_ver      板卡桥接程序版本字符串
 …   1   name_len
 …   …   name        板卡名（如 "FZ3B"）
-…   1   caps        能力位图 bit0=CAN bit1=RADAR_UDP bit2=CONTROL_50007
+…   1   caps        能力位图 bit0=CAN bit1=RADAR_UDP bit2=旧版保留 bit3=允许受限控制
 ```
 
 ---

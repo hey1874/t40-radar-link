@@ -298,11 +298,13 @@ class Bridge(object):
         self.log("雷达 UDP 就绪: :%d" % self.args.udp_port)
         while True:
             try:
-                data, addr = s.recvfrom(4096)
+                data, addr = s.recvfrom(65535)
             except socket.timeout:
                 continue
             except Exception:
                 time.sleep(0.2)
+                continue
+            if addr[0] != self.args.radar_ip:
                 continue
             self.stat["udp_pkts"] += 1
             self.stat["udp_bytes"] += len(data)
@@ -546,36 +548,24 @@ class Bridge(object):
         msg = ""
         cookie = 0
         try:
-            if op == OP_SET_RPM:
-                rpm = struct.unpack("<H", args[:2])[0]
-                if not self.can_send_duml(0x1E80, struct.pack("<H", rpm)):
-                    result, msg = 3, "CAN 发送失败"
-            elif op == OP_STOP:
-                if not self.can_send_duml(0x1E82):
-                    result, msg = 3, "CAN 发送失败"
-            elif op == OP_MOTOR_ENABLE:
-                if not self.can_send_duml(0x1E09):
-                    result, msg = 3, "CAN 发送失败"
-            elif op == OP_MOTOR_DISABLE:
-                if not self.can_send_duml(0x1E0A):
-                    result, msg = 3, "CAN 发送失败"
-            elif op == OP_HMS:
-                if not self.can_send_duml(0x1E83, bytes([args[0] if args else 0])):
-                    result, msg = 3, "CAN 发送失败"
-            elif op == OP_RAW_CAN:
-                can_id = struct.unpack("<I", args[:4])[0]
-                dlc = args[4]
-                data = args[5:5 + dlc]
-                if not self.can_send_raw(can_id, data):
-                    result, msg = 3, "CAN 发送失败"
-            elif op == OP_SET_STREAM:
-                self.stream_mask = struct.unpack("<I", args[:4])[0]
-            elif op == OP_PING:
+            if op == OP_PING:
                 cookie = struct.unpack("<I", args[:4])[0] if len(args) >= 4 else 0
-            elif op == OP_RAW_DUML:
-                msg_id = struct.unpack("<H", args[:2])[0]
-                if not self.can_send_duml(msg_id, args[2:]):
+            elif not self.args.local_control:
+                result, msg = 1, "只读桥接"
+            elif op == OP_SET_STREAM and len(args) == 4:
+                self.stream_mask = struct.unpack("<I", args)[0]
+            elif op in (OP_SET_RPM, OP_STOP, OP_MOTOR_ENABLE, OP_MOTOR_DISABLE):
+                if op == OP_SET_RPM:
+                    if len(args) != 2 or struct.unpack("<H", args)[0] > 1800:
+                        raise ValueError("rpm 0..1800")
+                elif args:
+                    raise ValueError("不接受附加参数")
+                mid = {OP_SET_RPM: 0x1E80, OP_STOP: 0x1E82,
+                       OP_MOTOR_ENABLE: 0x1E09, OP_MOTOR_DISABLE: 0x1E0A}[op]
+                if not self.can_send_duml(mid, args):
                     result, msg = 3, "CAN 发送失败"
+                else:
+                    msg = "已交给 CAN，设备状态待确认"
             else:
                 result, msg = 1, "不支持的 op 0x%02X" % op
         except Exception as exc:
@@ -627,8 +617,11 @@ class Bridge(object):
             self.q = queue.Queue(maxsize=QUEUE_MAX)
         q = self.q
         # HELLO（此时发送线程还没起，独占 socket）
-        hello = struct.pack("<H", 1) + bytes([len("1.0.0")]) + b"1.0.0"
-        hello += bytes([len("FZ3B")]) + b"FZ3B" + bytes([0x07])
+        hello = struct.pack("<H", 1) + bytes([len("1.1.0")]) + b"1.1.0"
+        caps = int(not self.args.no_can) | (int(not self.args.no_udp) << 1)
+        if self.args.local_control and not self.args.no_can:
+            caps |= 8
+        hello += bytes([len("FZ3B")]) + b"FZ3B" + bytes([caps])
         try:
             conn.sendall(encode_frame(T_HELLO, hello, 0, now_ns()))
         except Exception:
@@ -687,10 +680,10 @@ class Bridge(object):
     def tcp_server(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", self.args.port))
+        srv.bind((self.args.bind, self.args.port))
         srv.listen(1)
-        self.log("TCP 监听 0.0.0.0:%d" % self.args.port)
-        print("listening on 0.0.0.0:%d" % self.args.port, flush=True)
+        self.log("TCP 监听 %s:%d" % (self.args.bind, self.args.port))
+        print("listening on %s:%d" % (self.args.bind, self.args.port), flush=True)
         while True:
             conn, addr = srv.accept()
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -727,7 +720,11 @@ def main():
     ap.add_argument("--no-udp", action="store_true")
     ap.add_argument("--status-hz", type=float, default=2.0,
                     help="状态采集频率（默认 2 Hz）")
+    ap.add_argument("--bind", default="192.168.9.1")
+    ap.add_argument("--local-control", action="store_true", help="只在本地回环开放有限控制")
     a = ap.parse_args()
+    if a.local_control and a.bind != "127.0.0.1":
+        ap.error("控制模式必须绑定 127.0.0.1，通过 SSH 隧道访问")
     Bridge(a).run()
 
 

@@ -292,7 +292,7 @@ class MainActivity : Activity() {
             return
         }
         action(s)
-        tvAck.text = "$label：已下发，等板卡应答…"
+        tvAck.text = "$label：已排队，等待板卡应答…"
     }
 
     // ------------------------------------------------------------------ 连接
