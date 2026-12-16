@@ -29,6 +29,7 @@
 # ---------------------------------------------------------------------------
 set -u
 
+[ ! -f /root/t40.env ] || . /root/t40.env
 IF_RADAR=${IF_RADAR:-wlx00037f2044d2}
 AP_RADAR=${AP_RADAR:-/root/ap_1021.conf}
 GRACE_BOOT=${GRACE_BOOT:-300}     # 开机后多久才开始管
@@ -191,6 +192,7 @@ while :; do
         continue
     fi
 
+    [ "${T40_CONTROL:-0}" = 1 ] || continue
     # ---- C. 雷达 AP 网卡不存在 ----
     #      要区分两件事：USB 上有没有那颗 AR1021x。
     #      有设备没网卡 = 驱动/USB 的问题，重启板卡有意义；

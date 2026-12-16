@@ -104,3 +104,23 @@ class CloudTest(unittest.TestCase):
         np.testing.assert_allclose(w.cur_item.getData(), (x, y), atol=1e-10)
         self.assertIs(w.snapshot, snapshot)
         self.assertEqual(w.hist_pts, 0)
+
+    def test_disconnect_and_final_frame(self):
+        w = self.win
+        self.assertFalse(w.btn_rpm.isEnabled())
+        w.worker.session(True)
+        self.assertTrue(w.btn_rpm.isEnabled())
+        self.assertTrue(w.worker.send_cmd(2))
+        w.worker.session(False)
+        self.assertFalse(w.btn_rpm.isEnabled())
+        self.assertFalse(w.worker.send_cmd(2))
+        w.worker.session(True)
+        self.assertEqual(w.worker._take_cmds(), [])
+        w.offline = True
+        with patch.object(cloud.time, "perf_counter", return_value=100):
+            for packet in list(packets())[:2]:
+                w._on_frame(cloud.decode_00f0(packet))
+        w._note("数据源已停止")
+        self.assertEqual(w.seq, w.snapshot[0])
+        w._note("板卡日志：CAN 打开失败")
+        self.assertTrue(w.link_ok)

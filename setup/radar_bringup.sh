@@ -10,11 +10,12 @@
 # ---------------------------------------------------------------------------
 set -u
 
+[ ! -f /root/t40.env ] || . /root/t40.env
 IF_RADAR=${IF_RADAR:-wlx00037f2044d2}
 AP_RADAR=${AP_RADAR:-/root/ap_1021.conf}
 HOSTAPD=${HOSTAPD:-/usr/sbin/hostapd}
 MODE=${MODE:-2}
-RPM=${RPM:-1200}
+
 RADAR_WAIT=${RADAR_WAIT:-90}
 
 say() { echo "[$(date '+%H:%M:%S')] $*"; }
@@ -32,7 +33,7 @@ if [ ! -e "/sys/class/net/$IF_RADAR" ]; then
 fi
 
 say "雷达网卡出现: $IF_RADAR"
-iw reg set US 2>/dev/null
+# 使用按当地法规配置的 hostapd 国家码
 ip link set "$IF_RADAR" up
 ip addr flush dev "$IF_RADAR" 2>/dev/null
 ip addr add 192.168.8.1/24 dev "$IF_RADAR" 2>/dev/null
@@ -59,12 +60,16 @@ while [ $i -lt 60 ]; do
     [ "$r2" -gt "$r1" ] && { say "雷达已连上"; break; }
     i=$((i+1))
 done
-[ $i -ge 60 ] && say "!! 60 秒没等到雷达数据（radar_min 照样启动）"
+[ $i -ge 60 ] && say "!! 60 秒没等到雷达数据"
 
+if [ "${T40_CONTROL:-0}" != 1 ] || [ "$i" -ge 60 ]; then
+    say "只读模式或未收到数据，跳过主动会话"
+    exit 0
+fi
 if ! pgrep -f "python3.*radar_min\.py" >/dev/null 2>&1; then
-    say "启动 radar_min.py (mode=$MODE rpm=$RPM)"
-    setsid nohup python3 -u /root/radar_min.py --mode "$MODE" --rpm "$RPM" \
-          --flight-ctrl --no-speed-relay > /root/radarmin.log 2>&1 < /dev/null &
+    say "启动 radar_min.py (mode=$MODE)"
+    setsid nohup python3 -u /root/radar_min.py --mode "$MODE" \
+          --no-speed-relay > /root/radarmin.log 2>&1 < /dev/null &
     sleep 3
 fi
 

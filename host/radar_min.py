@@ -89,7 +89,7 @@ def parse_v1(d):
     if len(d) < 13 or d[0] != 0x55:
         return None
     total = d[1] | ((d[2] & 0x03) << 8)
-    if total != len(d):
+    if total != len(d) or crc8(d[:3]) != d[3] or crc16(d[:-2]) != int.from_bytes(d[-2:], "little"):
         return None
     return {
         "sender": d[4], "receiver": d[5],
@@ -195,6 +195,8 @@ class Client(object):
                 continue
             except Exception:
                 continue
+            if addr[0] != self.args.radar:
+                continue
             fr = parse_v1(data)
             if not fr:
                 continue
@@ -206,6 +208,8 @@ class Client(object):
                 if self.args.no_speed_relay and mid == 0x1E80:
                     if self.args.verbose:
                         print("UDP<- 0x1E80 已忽略（--no-speed-relay）")
+                    continue
+                if not self.args.allow_relay or mid in (0x1E80, 0x1E09):
                     continue
                 self.can_send(mid, fr["payload"])
                 if self.args.verbose:
@@ -297,7 +301,10 @@ def main():
     ap.add_argument("--no-speed-relay", action="store_true",
                     help="不转发雷达自己的 0x1E80 转速指令，让手动设的转速生效")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--allow-relay", action="store_true", help="仅在隔离测试网允许 UDP 控制转发")
     a = ap.parse_args()
+    if a.rpm is not None and not 0 <= a.rpm <= 1800:
+        ap.error("rpm 0..1800")
     print("radar_min: radar=%s:%d can=%s mode=%d hz=%.0f"
           % (a.radar, a.port, a.can, a.mode, a.hz))
     Client(a).run()

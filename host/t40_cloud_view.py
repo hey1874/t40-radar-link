@@ -5,7 +5,7 @@
 一条命令就能跑：
 
     # 默认就是这个：走板卡转发（电脑连 t40_link，板卡 192.168.9.1）
-    # 连不上时还会自动让 Windows 去连 t40_link 这个 WiFi（--no-wifi 可关）
+    # Windows 可加 --wifi t40_link 启用自动切换
     python t40_cloud_view.py
 
     # 2) 直连雷达 UDP（电脑在雷达 AP 网段时）
@@ -77,6 +77,10 @@ LOG_PATH = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__
 
 
 # ================================================================= 日志 / 兜底
+if sys.platform == "darwin":
+    LOG_PATH = os.path.expanduser("~/Library/Logs/T40Cloud.log")
+
+
 def log(msg):
     try:
         if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 2_000_000:
@@ -271,6 +275,7 @@ class UdpSource(Source):
 class TcpSource(Source):
     """走板卡 t40_bridge.py 的 TCP 46000：断线自动重连 + 命令通道。"""
     can_cmd = True
+    session = staticmethod(lambda online: None)
 
     def __init__(self, host, port, emit, take_cmds=None, wifi=None):
         super().__init__(emit, take_cmds)
@@ -305,7 +310,11 @@ class TcpSource(Source):
                 self._status("已连上 %s:%d" % (self.host, self.port))
                 log("TCP 已连上 %s:%d" % (self.host, self.port))
                 backoff = 1.0
-                self._serve(sock)
+                self.session(False)
+                try:
+                    self._serve(sock)
+                finally:
+                    self.session(False)
                 if self.running:
                     self._status("连接断开，准备重连 …")
                     log("TCP 断开")
@@ -313,7 +322,8 @@ class TcpSource(Source):
                 self._status("连接 %s:%d 失败：%s（%.0f s 后重试）"
                              % (self.host, self.port, exc, backoff))
                 log("TCP 连接失败：%s" % exc)
-                self._try_wifi()
+                if self.running:
+                    self._try_wifi()
             finally:
                 try:
                     if sock:
@@ -336,7 +346,7 @@ class TcpSource(Source):
             return
         self._last_wifi_try = now
         cur = wifi_state()
-        if cur == self.wifi:
+        if not self.running or cur == self.wifi:
             return                       # 已经连着，问题不在 WiFi
         self._status("尝试连接 WiFi %s（当前：%s）…" % (self.wifi, cur or "未连接"))
         ok, msg = wifi_connect(self.wifi)
@@ -395,7 +405,9 @@ class TcpSource(Source):
                 del buf[:T40R_HDR + n + 4]
 
     def _dispatch(self, mtype, payload, ts, n):
-        if mtype == T_RADAR_UDP and n > 2:
+        if mtype == T_HELLO and n:
+            self.session(bool(payload[-1] & 8))
+        elif mtype == T_RADAR_UDP and n > 2:
             port = struct.unpack_from("<H", payload, 0)[0]
             if port == 40204:
                 self._emit(ts, bytes(payload[2:]), "radar")
@@ -497,23 +509,25 @@ class PcapSource(Source):
         try:
             pkts = self._udp_40204(self._read(self.path))
         except Exception as exc:
-            self._status("读 pcap 失败：%s" % exc)
-            log("读 pcap 失败：%s" % exc)
-            return
+            raise ValueError("读 pcap 失败：%s" % exc) from exc
         if not pkts:
-            self._status("这个 pcap 里没有 40204 的 UDP")
-            return
+            raise ValueError("这个 pcap 里没有 40204 的 UDP")
         t0 = pkts[0][0]
         self._status("回放 %d 个 UDP 数据报（%.1f s），%.1f 倍速"
                      % (len(pkts), pkts[-1][0] - t0, self.speed))
         while self.running:
-            wall0 = time.time()
+            wall0 = time.monotonic()
             for ts, data in pkts:
                 if not self.running:
                     return
-                dt = wall0 + (ts - t0) / self.speed - time.time()
-                if dt > 0:
-                    time.sleep(min(dt, 0.2))
+                deadline = wall0 + (ts - t0) / self.speed
+                while self.running:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    time.sleep(min(left, 0.05))
+                if not self.running:
+                    return
                 self._emit(_now_ns(), data, "pcap")
             if not self.loop:
                 self._status("回放结束（用 --once 时只放一遍）")
@@ -623,6 +637,7 @@ def make_window_class(args):
         note = QtCore.Signal(str)
         board = QtCore.Signal(object)
         ack = QtCore.Signal(object)
+        access = QtCore.Signal(bool)
 
         def __init__(self, spec):
             super().__init__()
@@ -633,13 +648,23 @@ def make_window_class(args):
             self._cmds = collections.deque()
             self._lock = threading.Lock()
 
+        def session(self, online):
+            with self._lock:
+                self._cmds.clear()
+                self.can_cmd = online and not self.isInterruptionRequested()
+                allowed = self.can_cmd
+            self.access.emit(allowed)
+
         def send_cmd(self, op, payload=b""):
             with self._lock:
-                self._cmds.append(bytes([op]) + payload)
+                if not self.can_cmd:
+                    return False
+                self._cmds.append((time.monotonic(), bytes([op]) + payload))
+                return True
 
         def _take_cmds(self):
             with self._lock:
-                out = list(self._cmds)
+                out = [p for stamp, p in self._cmds if time.monotonic() - stamp < 1]
                 self._cmds.clear()
             return out
 
@@ -671,10 +696,12 @@ def make_window_class(args):
                     return
                 self.src.on_status = self._on_status
                 self.src.on_ack = self._on_ack
-                self.can_cmd = self.src.can_cmd
+                self.src.session = self.session
                 self.note.emit("数据源：" + self.src.name)
                 log("启动数据源 %s" % self.src.name)
                 self.src.running = True
+                if self.isInterruptionRequested():
+                    return
                 if getattr(args, "record", None):
                     self.recording = open(args.record, "xb")
                 try:
@@ -683,6 +710,7 @@ def make_window_class(args):
                         self.note.emit("正在录制 " + args.record)
                     self.src.run()
                 finally:
+                    self.session(False)
                     if self.recording is not None:
                         self.recording.close()
                 self.note.emit("数据源已停止")
@@ -693,9 +721,11 @@ def make_window_class(args):
                 self.note.emit("数据源异常：%s" % tb.strip().splitlines()[-1])
 
         def stop(self):
+            self.requestInterruption()
+            self.session(False)
             if self.src:
                 self.src.stop()
-            self.wait(2500)
+            self.wait()
 
     def build_source(spec, emit, note, take_cmds):
         if spec.startswith("demo"):
@@ -708,6 +738,18 @@ def make_window_class(args):
             s = TcpSource(host or "127.0.0.1", int(port or 46000), emit, take_cmds,
                           wifi=(None if getattr(args, "no_wifi", False)
                                 else (getattr(args, "wifi", "") or None)))
+        elif spec == "macusb":
+            if __package__:
+                from .mac_usb import MacUSB
+            else:
+                from mac_usb import MacUSB
+            s = MacUSB(emit, take_cmds, args.pcan, args.active)
+        elif spec in ("winusb", "tap"):
+            if __package__:
+                from .windows_direct import Direct
+            else:
+                from windows_direct import Direct
+            s = Direct(spec, emit, take_cmds, args.pcan, args.active)
         elif spec.startswith("raw:"):
             s = ReplaySource(spec[4:], emit, args.speed, not args.once)
         elif spec.startswith("pcap:"):
@@ -758,6 +800,7 @@ def make_window_class(args):
             self.offline = args.src.startswith(("raw:", "pcap:"))
             self.playback_state = "回放中"
             self.bad_frames = 0
+            self.pending_draw = None
             self.snapshot = None
             self._cnt_frames = 0
             self._cnt_pts = 0
@@ -783,6 +826,7 @@ def make_window_class(args):
             self.worker.note.connect(self._note)
             self.worker.board.connect(self._on_board)
             self.worker.ack.connect(self._on_ack)
+            self.worker.access.connect(self.control_group.setEnabled)
             self.worker.start()
             log("窗口启动，src=%s" % args.src)
 
@@ -894,7 +938,8 @@ def make_window_class(args):
             f1.addRow(self.ck_ccw)
             pl.addWidget(g1)
 
-            g2 = QtWidgets.QGroupBox("雷达转速（走板卡 → CAN 0x1E80）")
+            self.control_group = g2 = QtWidgets.QGroupBox("雷达电机 · CAN")
+            g2.setEnabled(False)
             v2 = QtWidgets.QVBoxLayout(g2)
             hb = QtWidgets.QHBoxLayout()
             self.sp_rpm = QtWidgets.QSpinBox()
@@ -930,8 +975,7 @@ def make_window_class(args):
                                                 ask="让雷达停转？停转后就没有点云了。"))
             hb3.addWidget(b)
             v2.addLayout(hb3)
-            tip = QtWidgets.QLabel("提示：改转速会直接下发 CAN 0x1E80；\n"
-                                   "若雷达自己在发转速，radar_min 的转发会覆盖它。")
+            tip = QtWidgets.QLabel("主动连接建立后可用。发送成功仅代表交给驱动，请另行确认设备状态。")
             tip.setWordWrap(True)
             tip.setStyleSheet("color:#8a6d3b;font-size:10px")
             v2.addWidget(tip)
@@ -1021,6 +1065,7 @@ def make_window_class(args):
             # 数据照收，但重画限速：每帧都重画的话，数据源比界面快时 GUI 线程会被占满
             # （点云 60k 点一次重画 ~13 ms，40 帧/s 就要 500 ms/s）。
             draw = (t_gui - self._t_draw) >= DRAW_MIN_DT
+            self.pending_draw = None if draw else (self.seq, xyz, c3)
             if draw:
                 self._t_draw = t_gui
                 self.snapshot = (self.seq, xyz, c3)
@@ -1218,6 +1263,7 @@ def make_window_class(args):
             self._grid()
 
         def _clear(self, *a):
+            self.pending_draw = None
             self.snapshot = None
             self.export_btn.setEnabled(False)
             self._hist_clear()
@@ -1229,9 +1275,17 @@ def make_window_class(args):
             self.btn_pause.setText("继续" if on else "暂停")
 
         def _shot(self):
-            fn = os.path.abspath(time.strftime("t40_cloud_%Y%m%d_%H%M%S.png"))
-            self.pw.grab().save(fn)
-            self._note("已保存 %s" % fn)
+            name = time.strftime("t40_cloud_%Y%m%d_%H%M%S.png")
+            if sys.platform == "darwin":
+                fn, _ = QtWidgets.QFileDialog.getSaveFileName(self, "保存点云截图", name, "PNG (*.png)")
+                if not fn:
+                    return
+            else:
+                fn = os.path.abspath(name)
+            if self.pw.grab().save(fn, "PNG"):
+                self._note("已保存 %s" % fn)
+            else:
+                self._note("保存截图失败，请检查目录写入权限和可用空间")
 
         # ---------------- 状态 / 看门狗 ----------------
         def _banner(self, color, text):
@@ -1246,14 +1300,21 @@ def make_window_class(args):
             if self.offline:
                 if text == "数据源已停止":
                     self.playback_state = "回放结束"
+                    if self.pending_draw is not None and not self.paused:
+                        self.snapshot, self.pending_draw = self.pending_draw, None
+                        _, xyz, c3 = self.snapshot
+                        self.export_btn.setEnabled(bool(len(c3)))
+                        self._draw_current(*self._project(*xyz), c3)
                 elif "异常" in text or "失败" in text:
                     self.playback_state = text
+            if text.startswith(("等待直连", "监听 UDP")):
+                self.last_err = text
             if text.startswith("已连上"):
                 self.link_ok = True
                 self.t_status = 0.0        # 新连接重新计时
                 self.t_conn = time.time()
                 self._warned_status = False
-            elif "失败" in text or "断开" in text or "异常" in text:
+            elif text.startswith(("连接断开", "数据源异常", "绑定 ", "连接 ")) and any(k in text for k in ("失败", "断开", "异常")):
                 self.link_ok = False
                 self.last_err = text
             if text.startswith("数据源："):
@@ -1304,6 +1365,9 @@ def make_window_class(args):
                 self._banner("err" if failed else "idle",
                              "%s · 最新有效帧 %d · 校验失败 %d" %
                              (self.playback_state, self.seq, self.bad_frames))
+                return
+            if args.src in ("tap", "winusb", "macusb") and not self.link_ok and self.last_err.startswith("等待"):
+                self._banner("idle", self.last_err)
                 return
             if not self.link_ok:
                 self._banner("err", "✖ %s" % self.last_err)
@@ -1424,12 +1488,11 @@ def make_window_class(args):
                     QtWidgets.QMessageBox.No)
                 if r != QtWidgets.QMessageBox.Yes:
                     return
-            if not self.worker.can_cmd:
-                self.lbl_ack.setText("%s：当前数据源不支持控制（只有 tcp:// 板卡转发可以）" % name)
+            if not self.worker.send_cmd(op, payload):
+                self.lbl_ack.setText("%s：当前离线或只读" % name)
                 self.lbl_ack.setStyleSheet("color:#9a6b00")
                 return
-            self.worker.send_cmd(op, payload)
-            self.lbl_ack.setText("%s：已下发，等板卡应答…" % name)
+            self.lbl_ack.setText("%s：已排队，等待发送结果…" % name)
             self.lbl_ack.setStyleSheet("color:#666")
             log("下发命令 %s op=0x%02X %s" % (name, op, payload.hex()))
 
@@ -1451,6 +1514,15 @@ def make_window_class(args):
             self._cmd(OP_SET_RPM, _s.pack("<H", rpm), "设置转速 %d" % rpm)
 
         def closeEvent(self, ev):
+            if self.worker and self.worker.isRunning():
+                self.worker.requestInterruption()
+                if self.worker.src:
+                    self.worker.src.stop()
+                self.setEnabled(False)
+                self.statusBar().showMessage("正在关闭连接并保存录制…")
+                ev.ignore()
+                QtCore.QTimer.singleShot(100, self.close)
+                return
             self.timer.stop()
             self.watch.stop()
             log("窗口关闭")
@@ -1501,12 +1573,12 @@ def selftest(path):
     print("  自检通过")
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description="T40 雷达 0x00F0 点云实时显示")
     ap.add_argument("--src", default="tcp://192.168.9.1:46000",
-                    help="tcp://host:port（默认板卡）| udp://bind:port | pcap:file | raw:file | sector:file | demo")
-    ap.add_argument("--wifi", default="t40_link",
-                    help="连不上板卡时自动加入的 WiFi（默认 t40_link，空串关闭）")
+                    help="tcp://host:port（默认板卡）| udp://bind:port | pcap:file | raw:file | sector:file | winusb | tap | macusb | demo")
+    ap.add_argument("--wifi", default="",
+                    help="连不上板卡时自动加入的 WiFi（显式指定 SSID 后启用）")
     ap.add_argument("--no-wifi", action="store_true", help="不要在连不上时自动切 WiFi")
     ap.add_argument("--speed", type=float, default=1.0, help="pcap / raw 回放倍速")
     ap.add_argument("--once", action="store_true", help="pcap / raw 只放一遍")
@@ -1517,12 +1589,16 @@ def main():
                     help="方位顺时针（默认逆时针）")
     ap.add_argument("--selftest", metavar="PCAP", help="不开界面，只跑解码链路")
     ap.add_argument("--open", action="store_true", help="选择离线录制或扇区快照")
+    ap.add_argument("--pcan", default="PCAN_USBBUS1")
+    ap.add_argument("--active", action="store_true", help="直连时启用 PCAN 和主动会话，默认只接收")
     ap.add_argument("--record", metavar="FILE", help="将 TCP/UDP 原始雷达包录到新文件")
-    args = ap.parse_args()
-    if args.record and (args.open or not args.src.startswith(("tcp://", "udp://"))):
-        ap.error("--record 仅支持实时 TCP 或 UDP 数据源")
+    args = ap.parse_args(argv)
+    if args.record and (args.open or (args.src not in ("tap", "winusb", "macusb") and not args.src.startswith(("tcp://", "udp://")))):
+        ap.error("--record 仅支持实时 TCP、UDP 或 USB 数据源")
     if not np.isfinite(args.speed) or args.speed <= 0:
         ap.error("--speed 必须为正数")
+    if args.active and args.src not in ("tap", "winusb", "macusb"):
+        ap.error("--active 仅适用于 winusb / tap / macusb")
     args.ccw = not args.cw            # 面板「方位逆时针」的初值
 
     log("=== 启动 argv=%s" % " ".join(sys.argv[1:]))
@@ -1547,10 +1623,10 @@ def main():
     sys.excepthook = hook
 
     try:
-        app = QtWidgets.QApplication(sys.argv)
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
         app.setStyle("Fusion")
         f = QtGui.QFont()
-        f.setFamilies(["Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC",
+        f.setFamilies(["PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC",
                        "Noto Sans CJK JP", "sans-serif"])
         f.setPointSize(9)
         app.setFont(f)

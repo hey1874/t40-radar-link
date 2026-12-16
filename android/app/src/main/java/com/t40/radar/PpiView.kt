@@ -198,7 +198,7 @@ class PpiView @JvmOverloads constructor(
      * （统计「点/秒」用它，口径和 PC 端一致；ptsLast 是本帧总点数）。
      */
     fun pushFrame(f: RadarDecoder.Frame): Int {
-        if (paused) return 0
+        if (paused || !f.sumOk) return 0
         frameCount++
         lastSeq = f.seq
         lastSumOk = f.sumOk
@@ -207,14 +207,20 @@ class PpiView @JvmOverloads constructor(
         ensureCur(n)
         RadarDecoder.project(f.az, f.el, f.r, n, clockwise, rotRad, curX, curY)
         System.arraycopy(f.c3, 0, curC3, 0, n)
-        curN = n
+        curN = 0
+        for (i in 0 until n) {
+            if (f.r[i] <= 0) continue
+            curX[curN] = curX[i]
+            curY[curN] = curY[i]
+            curC3[curN++] = curC3[i]
+        }
 
         // 阈值过滤：历史点按米存，改量程不用重算
         val lo = threshold
         var m = 0
         if (histFrames > 0) {
             ensureTmp(n)
-            for (k in 0 until n) {
+            for (k in 0 until curN) {
                 if (curC3[k] >= lo) {
                     tmpX[m] = curX[k]
                     tmpY[m] = curY[k]
@@ -223,7 +229,7 @@ class PpiView @JvmOverloads constructor(
             }
             if (m > 0) hist.addFrame(tmpX, tmpY, m, histFrames)
         } else {
-            for (k in 0 until n) if (curC3[k] >= lo) m++
+            for (k in 0 until curN) if (curC3[k] >= lo) m++
         }
         ptsTotal += m.toLong()
 
@@ -348,10 +354,11 @@ class PpiView @JvmOverloads constructor(
     }
 
     private fun drawCurrent(canvas: Canvas) {
-        if (paused || curN <= 0) return
+        if (curN <= 0) return
         for (i in 0 until NLEV) bucketN[i] = 0
         val lo = threshold
         for (k in 0 until curN) {
+            if (curC3[k] < lo) continue
             val t = ((curC3[k] - lo) / 300f).coerceIn(0f, 0.999f)
             val lv = (t * NLEV).toInt()
             var b = bucket[lv]

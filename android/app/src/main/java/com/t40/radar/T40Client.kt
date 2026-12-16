@@ -69,7 +69,8 @@ class T40Client(
         val atMs: Long,
     )
 
-    override val canCmd: Boolean get() = true
+    override val canCmd: Boolean get() = running && sock != null && control
+    @Volatile private var control = false
     override val name: String get() = "tcp $host:$port"
 
     @Volatile private var running = false
@@ -99,7 +100,7 @@ class T40Client(
     }
 
     override fun setRpm(rpm: Int) {
-        val r = rpm.coerceIn(0, 65535)
+        val r = rpm.coerceIn(0, 1800)
         cmds.offer(byteArrayOf(OP_SET_RPM.toByte(), (r and 0xFF).toByte(), ((r shr 8) and 0xFF).toByte()))
     }
 
@@ -125,6 +126,7 @@ class T40Client(
                 s.connect(java.net.InetSocketAddress(host, port), 5000)
                 s.tcpNoDelay = true
                 s.soTimeout = 200
+                cmds.clear()
                 sock = s
                 backoff = 1000L
                 listener.onState("已连上 $host:$port", true)
@@ -142,7 +144,9 @@ class T40Client(
                     s?.close()
                 } catch (_: Exception) {
                 }
+                control = false
                 sock = null
+                cmds.clear()
             }
             if (!running) break
             val until = System.currentTimeMillis() + backoff
@@ -230,7 +234,7 @@ class T40Client(
                     val p = RadarDecoder.u16(buf, off)
                     if (p == 40204) {
                         val f = RadarDecoder.decode(buf, off + 2, n - 2)
-                        if (f != null) listener.onFrame(f)
+                        if (f != null && f.sumOk) listener.onFrame(f)
                     }
                 }
             }
@@ -266,7 +270,8 @@ class T40Client(
                 listener.onLog("板卡日志：" + String(buf, off, n, Charsets.UTF_8).trim())
             }
             T_HELLO -> if (n > 0) {
-                listener.onState("板卡 HELLO（桥接在线）", true)
+                control = (buf[off + n - 1].toInt() and 8) != 0
+                listener.onState(if (control) "已连接" else "只读连接", true)
             }
         }
     }

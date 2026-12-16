@@ -6,9 +6,9 @@
 # 保护等于没开。所以这里用 while 循环把它拉起来；只有它自己判"该退出保护"
 # （rc=3，或存在 /root/hw_wdt.disarmed）时才停。
 #
-# 两个入口都会拉起它，靠下面的 ps 判断做幂等：
+# 已启用 systemd 时跳过 autostart，flock 防重复启动：
 #   1. /etc/systemd/system/t40-hwwdt.service   ← 开机就起，不依赖 start_all
-#   2. /root/autostart/40-hw-wdt.sh           ← start_all 扫描时也会起一次
+#   2. /root/autostart/40-hw-wdt.sh           ← 无 systemd 时由 start_all 启动
 # 之所以要两条：最常见的那种楔死就发生在 start_all 自己（insmod ath6kl）里，
 # 那时 autostart 根本轮不到执行，只能靠 systemd 那条。
 #
@@ -17,21 +17,16 @@
 # 日志：        /root/hw_wdt.log
 # ---------------------------------------------------------------------------
 set -u
+if [ "${1:-}" != service ] && systemctl -q is-enabled t40-hwwdt.service 2>/dev/null; then
+    exit 0
+fi
+exec 9>/run/t40-hwwdt.lock
+flock -n 9 || exit 0
 
 MARK=/root/hw_wdt.disarmed
 LOG=/root/hw_wdt.log
 
 say() { echo "[$(date '+%m-%d %H:%M:%S')] [wrapper] $*" >> "$LOG"; }
-
-# 上一份如果还在（systemctl restart 时 KillMode 只杀了外壳），先送走它。
-# 不能像以前那样"看到有人在跑就退出"：那样 restart 永远换不上新代码。
-# 注意本脚本自己的 cmdline 里没有 hw_wdt.py，所以这里不会误杀自己。
-stale=$(ps -eo pid,args 2>/dev/null | awk '/[h]w_wdt\.py/ {print $1}')
-if [ -n "$stale" ]; then
-    say "清理残留 hw_wdt.py: $stale"
-    for p in $stale; do kill -9 "$p" 2>/dev/null; done
-    sleep 1
-fi
 
 if [ -e "$MARK" ]; then
     say "存在 $MARK，硬件看门狗不启用（rm 掉它可恢复）"

@@ -20,16 +20,17 @@
 #   sh /root/start_all.sh --no-radar   # 不起雷达侧（ath6kl + 雷达 AP + radar_min）
 #   sh /root/start_all.sh --no-bridge  # 不起 t40_bridge
 #   sh /root/start_all.sh --stop       # 全停
-#   RPM=60 sh /root/start_all.sh       # 改转速
+
 # ---------------------------------------------------------------------------
 set -u
 
-IF_RADAR=wlx00037f2044d2      # 雷达自己的 AR1021x
-IF_LINK=wlx24050fb42703       # MT7612U，给电脑用
+[ ! -f /root/t40.env ] || . /root/t40.env
+IF_RADAR=${IF_RADAR:-wlx00037f2044d2}      # 雷达自己的 AR1021x
+IF_LINK=${IF_LINK:-wlx24050fb42703}       # MT7612U，给电脑用
 AP_RADAR=/root/ap_1021.conf
 AP_LINK=/root/hostapd_t40link.conf
 HOSTAPD=/usr/sbin/hostapd
-RPM=${RPM:-1200}
+
 MODE=${MODE:-2}
 RADAR_WAIT=${RADAR_WAIT:-240}
 USB_WAIT=${USB_WAIT:-45}
@@ -110,6 +111,14 @@ stop_all() {
 # A. 电脑链路最先起（这一段结束电脑就该能连上 t40_link）
 # ===========================================================================
 if [ "${1:-}" != "--no-link" ]; then
+    grep -Fxq "interface=$IF_LINK" "$AP_LINK" && ! grep -q CHANGEME "$AP_LINK" ||
+        { say "请先配置 t40.env 与 $AP_LINK"; exit 2; }
+fi
+if [ "${1:-}" != "--no-radar" ]; then
+    grep -Fxq "interface=$IF_RADAR" "$AP_RADAR" ||
+        { say "请先配置 t40.env 与 $AP_RADAR"; exit 2; }
+fi
+if [ "${1:-}" != "--no-link" ]; then
     # ---------- 1. USB 主机控制器（dwc3-xilinx 开机不自动加载）----------
     if [ ! -d /sys/bus/usb/devices/usb1 ]; then
         say "加载 dwc3-xilinx"
@@ -140,7 +149,7 @@ if [ "${1:-}" != "--no-link" ]; then
 
     # ---------- 4. 电脑链路 AP ----------
     if [ -e "/sys/class/net/$IF_LINK" ]; then
-        iw reg set US 2>/dev/null
+        # 使用按当地法规配置的 hostapd 国家码
         ip link set "$IF_LINK" up
         ip addr flush dev "$IF_LINK" 2>/dev/null
         ip addr add 192.168.9.1/24 dev "$IF_LINK" 2>/dev/null
@@ -201,7 +210,7 @@ if [ "${1:-}" != "--no-radar" ]; then
                 if [ -e "/sys/class/net/$IF_RADAR" ]; then
                     echo "[$(date '+%H:%M:%S')] try $try: 接口就绪 $IF_RADAR"
                     # 前面的 radar_bringup 可能已经等超时退出了，这里补一刀（幂等）
-                    IF_RADAR="$IF_RADAR" AP_RADAR="$AP_RADAR" MODE="$MODE" RPM="$RPM" \
+                    IF_RADAR="$IF_RADAR" AP_RADAR="$AP_RADAR" MODE="$MODE" \
                         RADAR_WAIT=90 setsid nohup sh /root/radar_bringup.sh \
                         >> /root/radar_bringup.log 2>&1 < /dev/null &
                     exit 0
@@ -225,7 +234,7 @@ if [ "${1:-}" != "--no-radar" ]; then
     RADAR_WAIT=${RADAR_WAIT:-240}
     if ! running "radar_bringup\.sh"; then
         say "启动雷达看护 radar_bringup.sh（后台，等 $IF_RADAR 最多 ${RADAR_WAIT}s）"
-        IF_RADAR="$IF_RADAR" AP_RADAR="$AP_RADAR" MODE="$MODE" RPM="$RPM" RADAR_WAIT="$RADAR_WAIT" \
+        IF_RADAR="$IF_RADAR" AP_RADAR="$AP_RADAR" MODE="$MODE" RADAR_WAIT="$RADAR_WAIT" \
             setsid nohup sh /root/radar_bringup.sh > /root/radar_bringup.log 2>&1 < /dev/null &
     fi
 fi
@@ -234,7 +243,11 @@ fi
 if [ "${1:-}" != "--no-bridge" ]; then
     if ! running "t40_bridge\.py"; then
         say "启动 t40_bridge.py"
-        setsid nohup python3 -u /root/t40_bridge.py > /root/bridge.log 2>&1 < /dev/null &
+        set -- --wifi "$IF_RADAR" --bind "${T40_BIND:-192.168.9.1}"
+        if [ "${T40_CONTROL:-0}" = 1 ]; then
+            set -- --wifi "$IF_RADAR" --bind 127.0.0.1 --local-control
+        fi
+        setsid nohup python3 -u /root/t40_bridge.py "$@" > /root/bridge.log 2>&1 < /dev/null &
         sleep 2
     fi
 fi
