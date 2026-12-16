@@ -77,6 +77,10 @@ LOG_PATH = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__
 
 
 # ================================================================= 日志 / 兜底
+if sys.platform == "darwin":
+    LOG_PATH = os.path.expanduser("~/Library/Logs/T40Cloud.log")
+
+
 def log(msg):
     try:
         if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 2_000_000:
@@ -731,6 +735,12 @@ def make_window_class(args):
             s = TcpSource(host or "127.0.0.1", int(port or 46000), emit, take_cmds,
                           wifi=(None if getattr(args, "no_wifi", False)
                                 else (getattr(args, "wifi", "") or None)))
+        elif spec == "macusb":
+            if __package__:
+                from .mac_usb import MacUSB
+            else:
+                from mac_usb import MacUSB
+            s = MacUSB(emit, take_cmds, args.pcan, args.active)
         elif spec in ("winusb", "tap"):
             if __package__:
                 from .windows_direct import Direct
@@ -1344,7 +1354,7 @@ def make_window_class(args):
                              "%s · 最新有效帧 %d · 校验失败 %d" %
                              (self.playback_state, self.seq, self.bad_frames))
                 return
-            if args.src in ("tap", "winusb") and not self.link_ok and self.last_err.startswith("等待"):
+            if args.src in ("tap", "winusb", "macusb") and not self.link_ok and self.last_err.startswith("等待"):
                 self._banner("idle", self.last_err)
                 return
             if not self.link_ok:
@@ -1551,10 +1561,10 @@ def selftest(path):
     print("  自检通过")
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description="T40 雷达 0x00F0 点云实时显示")
     ap.add_argument("--src", default="tcp://192.168.9.1:46000",
-                    help="tcp://host:port（默认板卡）| udp://bind:port | pcap:file | raw:file | sector:file | winusb | tap | demo")
+                    help="tcp://host:port（默认板卡）| udp://bind:port | pcap:file | raw:file | sector:file | winusb | tap | macusb | demo")
     ap.add_argument("--wifi", default="",
                     help="连不上板卡时自动加入的 WiFi（显式指定 SSID 后启用）")
     ap.add_argument("--no-wifi", action="store_true", help="不要在连不上时自动切 WiFi")
@@ -1570,13 +1580,13 @@ def main():
     ap.add_argument("--pcan", default="PCAN_USBBUS1")
     ap.add_argument("--active", action="store_true", help="直连时启用 PCAN 和主动会话，默认只接收")
     ap.add_argument("--record", metavar="FILE", help="将 TCP/UDP 原始雷达包录到新文件")
-    args = ap.parse_args()
-    if args.record and (args.open or (args.src not in ("tap", "winusb") and not args.src.startswith(("tcp://", "udp://")))):
-        ap.error("--record 仅支持实时 TCP 或 UDP 数据源")
+    args = ap.parse_args(argv)
+    if args.record and (args.open or (args.src not in ("tap", "winusb", "macusb") and not args.src.startswith(("tcp://", "udp://")))):
+        ap.error("--record 仅支持实时 TCP、UDP 或 USB 数据源")
     if not np.isfinite(args.speed) or args.speed <= 0:
         ap.error("--speed 必须为正数")
-    if args.active and args.src not in ("tap", "winusb"):
-        ap.error("--active 仅适用于 winusb / tap")
+    if args.active and args.src not in ("tap", "winusb", "macusb"):
+        ap.error("--active 仅适用于 winusb / tap / macusb")
     args.ccw = not args.cw            # 面板「方位逆时针」的初值
 
     log("=== 启动 argv=%s" % " ".join(sys.argv[1:]))
@@ -1601,10 +1611,10 @@ def main():
     sys.excepthook = hook
 
     try:
-        app = QtWidgets.QApplication(sys.argv)
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
         app.setStyle("Fusion")
         f = QtGui.QFont()
-        f.setFamilies(["Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC",
+        f.setFamilies(["PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC",
                        "Noto Sans CJK JP", "sans-serif"])
         f.setPointSize(9)
         app.setFont(f)

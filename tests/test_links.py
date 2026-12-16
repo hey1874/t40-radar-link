@@ -8,7 +8,8 @@ from bridge import t40_bridge as bridge
 from host import t40_cloud_view as cloud
 from host import radar_min as wire
 from host.winusb_transport import Fragments
-from host.windows_direct import Direct, command, unpack_can
+from host.windows_direct import Direct
+from host.direct_can import command, unpack_can
 
 
 def checksum(buf):
@@ -83,7 +84,13 @@ class LinkTests(unittest.TestCase):
         direct = Direct("winusb", emit, None, None, False)
         direct.running = True
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-            sender.bind(("127.0.0.2", 0))
+            try:
+                sender.bind(("127.0.0.2", 0))
+            except OSError as exc:
+                import errno
+                if exc.errno == errno.EADDRNOTAVAIL:
+                    self.skipTest("Windows loopback alias unavailable")
+                raise
             direct.note = lambda _: sender.sendto(bytes(4846), ("127.0.0.1", 40204))
             import threading
             timer = threading.Timer(2, direct.stop)
