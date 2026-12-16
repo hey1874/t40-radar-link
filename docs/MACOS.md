@@ -5,7 +5,7 @@
 ## 快速使用
 
 1. 先看[24 针母座和供电核对表](WIRING.md)。电气验收前只运行演示或打开文件。方向、排针和供电不能靠接入 Mac 试错。
-2. 从 [macOS 工作流](https://github.com/hey1874/t40-radar-link/actions/workflows/macos.yml) 的成功构建下载对应架构的制品。macos-26 对应 Apple 芯片 arm64，macos-15-intel 对应 Intel x86_64。解开外层制品和里面的 ZIP，保留完整的 T40Cloud.app。程序未做 Apple Developer ID 公证，如果系统阻止运行，可以按下文使用源码。
+2. 从 [macOS 工作流](https://github.com/hey1874/t40-radar-link/actions/workflows/macos.yml) 的成功构建下载 T40Cloud-universal2。该版本包含 Apple 芯片 arm64 和 Intel x86_64 两种架构。解开外层制品和里面的 ZIP，保留完整的 T40Cloud.app。程序使用本地临时签名，未经 Apple 公证，如果系统阻止运行，可以按下文使用源码。
 3. 直接启动进入选择窗口，默认三维演示。可先打开录制或 PCAP 文件。无需连接设备、启动 AP 或安装 PCAN 软件。
 4. 点「准备无线组件」并确认，会从[固定源码版本](https://github.com/6liunian/t40-radar-windows/tree/4b8ba269a904e49de473fc11b036d3e2d37a7719/native_windows)下载无线代码与两份固件。请先阅读[上游许可说明](https://github.com/6liunian/t40-radar-windows/blob/4b8ba269a904e49de473fc11b036d3e2d37a7719/THIRD_PARTY_NOTICES.md)。程序只提取清单中的 11 个文件，逐个验证 SHA-256，保存在当前用户的 `~/Library/Application Support/T40Cloud/版本号/`。不会安装 Windows 驱动、根证书、内核扩展或 TAP。没有网络时可使用下方命令导入同一提交的源码 ZIP。
 5. 点「检查驱动与设备」会验证本地组件，枚举 USB 并检查 CAN 库。该检查不启动无线 AP、不占用 CAN 通道。匹配的 USB ID 为 `0cf3:1022`。数量为 0 时检查数据线、Mac 配件访问授权和供电；数量大于 1 时只保留一台。库能加载不代表设备已接通。
@@ -55,5 +55,9 @@ python -m pip install 'pyinstaller>=6.16,<7'
 bash macos/build.sh
 dist/T40Cloud.app/Contents/MacOS/T40Cloud --smoke
 ```
+
+上述本地打包命令生成当前架构的应用。GitHub 构建用一次性虚拟环境执行 `python macos/universal.py --prepare`，再运行 `bash macos/build.sh --universal2`。准备步骤会合并并替换该虚拟环境中 NumPy、libusb 和 wrapt 的二进制文件，请勿在日常开发环境中执行。打包后检查每个 Mach-O 的两个架构和应用本地签名。在 Intel 上启动成功只代表该架构运行正常。手动触发工作流时还会在 Apple 芯片上启动同一份压缩包中的应用。
+
+[MacCAN 独立检查](https://github.com/hey1874/t40-radar-link/actions/runs/49768068023)在临时目录中验证 0.13.1 原始压缩包、库架构及 python-can 读取 API 版本。Intel Mac 返回 4.10.1.1。此检查不会打开 PCAN 通道。
 
 完整模拟测试需先准备无线组件。测试把 60 帧样本按倒序分片封装为 HTC 数据，再验证逐字节还原、15418 点解码、错误芯片拒绝、断开清理及 CAN 模拟。Windows 专用回环地址不可用时跳过相应测试。打包后自检会从启动菜单打开演示，确认已绘制点云，且电机控制保持禁用。真实设备上的 USB 传输稳定性、AP 关联和 PCAN 双向通信待验收。Mac 直连不读取独立实时扇区，已有快照可离线打开。
