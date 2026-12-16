@@ -29,7 +29,8 @@ jobs:
           echo "96bf5c4e5546e664cbd3ff0d99aa4704f23b2267d6393017ca130920519d6af4  mac.tar.gz" | shasum -a 256 -c -
           tar -xzf mac.tar.gz
           driver=$(find "$temp" -type f -name 'libPCBUSB.0.13.1.dylib' -print -quit)
-          lipo -verify_arch x86_64 arm64 "$driver"
+          lipo "$driver" -archs
+          lipo "$driver" -verify_arch x86_64 arm64
           ln -s "$driver" "$temp/libPCBUSB.dylib"
           cd "$GITHUB_WORKSPACE"
           export DYLD_FALLBACK_LIBRARY_PATH="$temp:/usr/local/lib:/usr/lib"
