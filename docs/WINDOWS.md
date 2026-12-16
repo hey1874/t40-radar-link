@@ -1,6 +1,6 @@
 # Windows x64 直连
 
-有两条独立通路。雷达的 AR1021x USB 接口配合 WinUSB 和用户态无线传输程序接收点云。PCAN-USB 配合 PEAK 驱动和 PCAN-Basic 处理 CAN。仅接 CAN 无法获得点云。无需 FZ3B。未实现 macOS 原生无线驱动。
+有两条独立通路。雷达的 AR1021x USB 接口配合 WinUSB 和用户态无线传输程序接收点云。PCAN-USB 配合 PEAK 驱动和 PCAN-Basic 处理 CAN。仅接 CAN 无法获得点云。无需 FZ3B。Mac 用户见 [macOS 用户态驱动](MACOS.md)。
 
 ## 准备
 

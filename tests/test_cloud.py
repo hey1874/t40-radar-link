@@ -107,9 +107,12 @@ class CloudTest(unittest.TestCase):
 
     def test_disconnect_and_final_frame(self):
         w = self.win
+        self.assertFalse(w.btn_rpm.isEnabled())
         w.worker.session(True)
+        self.assertTrue(w.btn_rpm.isEnabled())
         self.assertTrue(w.worker.send_cmd(2))
         w.worker.session(False)
+        self.assertFalse(w.btn_rpm.isEnabled())
         self.assertFalse(w.worker.send_cmd(2))
         w.worker.session(True)
         self.assertEqual(w.worker._take_cmds(), [])

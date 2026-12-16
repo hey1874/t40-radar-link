@@ -637,6 +637,7 @@ def make_window_class(args):
         note = QtCore.Signal(str)
         board = QtCore.Signal(object)
         ack = QtCore.Signal(object)
+        access = QtCore.Signal(bool)
 
         def __init__(self, spec):
             super().__init__()
@@ -651,6 +652,8 @@ def make_window_class(args):
             with self._lock:
                 self._cmds.clear()
                 self.can_cmd = online and not self.isInterruptionRequested()
+                allowed = self.can_cmd
+            self.access.emit(allowed)
 
         def send_cmd(self, op, payload=b""):
             with self._lock:
@@ -823,6 +826,7 @@ def make_window_class(args):
             self.worker.note.connect(self._note)
             self.worker.board.connect(self._on_board)
             self.worker.ack.connect(self._on_ack)
+            self.worker.access.connect(self.control_group.setEnabled)
             self.worker.start()
             log("窗口启动，src=%s" % args.src)
 
@@ -934,7 +938,8 @@ def make_window_class(args):
             f1.addRow(self.ck_ccw)
             pl.addWidget(g1)
 
-            g2 = QtWidgets.QGroupBox("雷达转速（走板卡 → CAN 0x1E80）")
+            self.control_group = g2 = QtWidgets.QGroupBox("雷达电机 · CAN")
+            g2.setEnabled(False)
             v2 = QtWidgets.QVBoxLayout(g2)
             hb = QtWidgets.QHBoxLayout()
             self.sp_rpm = QtWidgets.QSpinBox()
@@ -970,8 +975,7 @@ def make_window_class(args):
                                                 ask="让雷达停转？停转后就没有点云了。"))
             hb3.addWidget(b)
             v2.addLayout(hb3)
-            tip = QtWidgets.QLabel("提示：改转速会直接下发 CAN 0x1E80；\n"
-                                   "若雷达自己在发转速，radar_min 的转发会覆盖它。")
+            tip = QtWidgets.QLabel("主动连接建立后可用。发送成功仅代表交给驱动，请另行确认设备状态。")
             tip.setWordWrap(True)
             tip.setStyleSheet("color:#8a6d3b;font-size:10px")
             v2.addWidget(tip)
@@ -1271,9 +1275,17 @@ def make_window_class(args):
             self.btn_pause.setText("继续" if on else "暂停")
 
         def _shot(self):
-            fn = os.path.abspath(time.strftime("t40_cloud_%Y%m%d_%H%M%S.png"))
-            self.pw.grab().save(fn)
-            self._note("已保存 %s" % fn)
+            name = time.strftime("t40_cloud_%Y%m%d_%H%M%S.png")
+            if sys.platform == "darwin":
+                fn, _ = QtWidgets.QFileDialog.getSaveFileName(self, "保存点云截图", name, "PNG (*.png)")
+                if not fn:
+                    return
+            else:
+                fn = os.path.abspath(name)
+            if self.pw.grab().save(fn, "PNG"):
+                self._note("已保存 %s" % fn)
+            else:
+                self._note("保存截图失败，请检查目录写入权限和可用空间")
 
         # ---------------- 状态 / 看门狗 ----------------
         def _banner(self, color, text):

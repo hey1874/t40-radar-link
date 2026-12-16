@@ -6,7 +6,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from host import mac_assets, mac_usb, t40_cloud_view
 
@@ -101,3 +101,43 @@ class MacUSBTest(unittest.TestCase):
         can.assert_not_called()
         h.close.assert_called_once()
         s.session.assert_called_once_with(False)
+
+    def test_mac_pcan_requires_peer_and_disarms_on_loss(self):
+        h = Mock()
+        h.claimInterface.return_value = nullcontext()
+        usb = Mock(USBErrorTimeout=TimeoutError)
+        usb.USBContext.return_value = nullcontext(Mock())
+        can = Mock()
+        bus = can.Bus.return_value
+        bus.recv.return_value = None
+        s = mac_usb.MacUSB(Mock(), Mock(return_value=[]), "PCAN_USBBUS1", True)
+        s.note, s.session, s.running = Mock(), Mock(), True
+        pc, peer = b"client", b"device"
+        arp = (bytes.fromhex("0001080006040002") + peer + self.api.udp_bridge.RADAR_IP +
+               pc + self.api.network.HOST_IP)
+        packet = self.api.network.pack_data(pc + peer + bytes.fromhex("0806") + arp)
+        h.bulkRead.side_effect = [
+            self.api.htc.frame(2, packet),
+            self.api.htc.frame(1, bytes.fromhex("031000000000")),
+            IOError("unplug"),
+        ]
+        bulk = Mock()
+        with patch.object(mac_usb.sys, "platform", "darwin"), patch.dict("sys.modules", {"can": can}), \
+                patch.object(mac_usb, "usb_api", return_value=usb), \
+                patch.object(mac_usb, "devices", return_value=[Mock(open=lambda: h)]), \
+                patch.object(mac_usb, "start_radio", return_value=(bulk, {0x100: 1, 0x101: 2}, pc)):
+            with self.assertRaisesRegex(IOError, "unplug"):
+                s.run()
+        can.Bus.assert_called_once_with(interface="pcan", channel="PCAN_USBBUS1",
+                                        bitrate=1000000, ignore_config=True)
+        self.assertEqual(s.session.call_args_list, [call(True), call(False), call(False)])
+        s.take.assert_called_once()
+        bus.send.assert_not_called()
+        bus.shutdown.assert_called_once()
+        h.close.assert_called_once()
+        frames = [self.api.network.unpack_data(self.api.htc.decode(c.args[1])[1])
+                  for c in bulk.call_args_list]
+        udp = [frame for frame in frames if frame[12:14] == bytes.fromhex("0800")]
+        self.assertEqual(len(udp), 1)
+        self.assertEqual(udp[0][:12], peer + pc)
+        self.assertEqual(struct.unpack_from("!HH", udp[0], 34), (50007, 50007))

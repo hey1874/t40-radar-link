@@ -24,6 +24,8 @@ def menu(app):
     row = qt.QHBoxLayout()
     form.addLayout(row)
     setup, check = qt.QPushButton("准备无线组件"), qt.QPushButton("检查驱动与设备")
+    setup.setAutoDefault(False)
+    check.setAutoDefault(False)
     row.addWidget(setup)
     row.addWidget(check)
 
@@ -110,11 +112,29 @@ def main():
     if sys.argv[1:] == ["--smoke"]:
         from PySide6 import QtCore, QtWidgets
         from can.interfaces.pcan.basic import PCANBasic
-        mac_usb.usb_api()
+        with mac_usb.usb_api().USBContext() as ctx:
+            mac_usb.devices(ctx)
         mac_assets.modules()
         app = QtWidgets.QApplication([])
-        QtCore.QTimer.singleShot(1300, app.closeAllWindows)
-        return viewer.main(["--src", "demo"])
+        def open_demo():
+            dlg = app.activeModalWidget()
+            for button in dlg.findChildren(QtWidgets.QPushButton):
+                if button.isDefault():
+                    button.click()
+                    return
+            dlg.reject()
+
+        passed = []
+        def verify_demo():
+            for w in app.topLevelWidgets():
+                if w.isVisible() and getattr(w, "n_frame", 0) > 0 and not w.btn_rpm.isEnabled():
+                    passed.append(True)
+            app.closeAllWindows()
+
+        QtCore.QTimer.singleShot(200, open_demo)
+        QtCore.QTimer.singleShot(3500, verify_demo)
+        code = menu(app)
+        return code if passed else 1
     if len(sys.argv) > 1:
         return viewer.main()
     from PySide6 import QtWidgets

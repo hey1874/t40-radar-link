@@ -45,11 +45,12 @@ skills/t40-radar-reverse/   逆向过程与结论（SKILL.md + 四份详细报�
 
 ## 1.1 使用入口
 
+- [macOS 直连、无线检查与 MacCAN](docs/MACOS.md)
 - [Windows 直连、驱动检查与实机验收](docs/WINDOWS.md)
 - [24 针母座、接线核验与供电限制](docs/WIRING.md)
 - [审查修复、板卡权限与验证范围](docs/VALIDATION.md)
 
-**升级请同步更新桥接和客户端**。默认只读，启动脚本不下发转速或使能。只读模式下若雷达未主动出点，窗口会持续等待。Windows 可选直连，macOS 继续使用板卡 TCP 或离线模式。
+**升级请同步更新桥接和客户端**。默认只读，启动脚本不下发转速或使能。只读模式下若雷达未主动出点，窗口会持续等待。Windows 和 macOS 可选 USB 直连、板卡 TCP 或离线模式。macOS 直连需实机验收。
 
 ## 硬件连接
 
