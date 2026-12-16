@@ -1,0 +1,47 @@
+name: MacCAN driver compatibility
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, fix/desktop-link]
+    paths: ['host/direct_can.py', 'host/mac_usb.py', 'host/requirements-mac.txt', '.github/workflows/maccan.yml']
+permissions:
+  contents: read
+jobs:
+  driver:
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python CAN binding
+        run: python -m pip install "$(grep '^python-can==' host/requirements-mac.txt)"
+      - name: Check Universal driver in temporary directory without opening CAN
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          cd "$temp"
+          curl -fsSL --retry 2 -o mac.tar.gz https://github.com/mac-can/PCBUSB-Library/releases/download/v0.13.1/macOS_Library_for_PCANUSB_v0.13.1.tar.gz
+          echo "96bf5c4e5546e664cbd3ff0d99aa4704f23b2267d6393017ca130920519d6af4  mac.tar.gz" | shasum -a 256 -c -
+          tar -xzf mac.tar.gz
+          driver=$(find "$temp" -type f -name 'libPCBUSB.0.13.1.dylib' -print -quit)
+          lipo -verify_arch x86_64 arm64 "$driver"
+          ln -s "$driver" "$temp/libPCBUSB.dylib"
+          cd "$GITHUB_WORKSPACE"
+          export DYLD_FALLBACK_LIBRARY_PATH="$temp:/usr/local/lib:/usr/lib"
+          python - <<'PY'
+          from ctypes.util import find_library
+          from types import SimpleNamespace
+          from can.interfaces.pcan.basic import PCANBasic
+          from can.interfaces.pcan.pcan import PcanBus
+          from host.mac_usb import check
+          print("PCBUSB", find_library("PCBUSB"))
+          print("PCAN API", PcanBus.get_api_version(SimpleNamespace(m_objPCANBasic=PCANBasic())))
+          line = check().splitlines()[-1]
+          print(line)
+          assert "PCAN 库已加载" in line
+          PY

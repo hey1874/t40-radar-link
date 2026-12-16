@@ -16,7 +16,8 @@
 
 适配目标为 PEAK PCAN-USB，经典 CAN 1 Mbit/s。[MacCAN 兼容清单](https://github.com/mac-can/PCBUSB-Library#supported-devices)列出 IPEH-002021 和 IPEH-002022。本项目尚未做实机选型验证。建议先验证无线模块枚举。CAN 端的实际线序和终端仍需实测。未验证其他品牌的兼容性。
 
-- [MacCAN PCBUSB 0.13.1](https://github.com/mac-can/PCBUSB-Library/releases/tag/v0.13.1) 的 Universal 库支持 Apple 芯片和 Intel，目标系统为 macOS 15 或更高。先查[库说明](https://github.com/mac-can/PCBUSB-Library/tree/c9a2a1c40929f9a07b3e0a691de502863cab6559/Binaries/Universal_64)及[授权条款](https://github.com/mac-can/PCBUSB-Library/blob/c9a2a1c40929f9a07b3e0a691de502863cab6559/LICENSE)。按供应商说明安装与系统版本匹配的库。本项目不附带或自动安装该库。
+- [MacCAN PCBUSB 0.13.1](https://github.com/mac-can/PCBUSB-Library/releases/tag/v0.13.1) 的 Universal 库支持 Apple 芯片和 Intel，目标系统为 macOS 15 或更高。先查[库说明](https://github.com/mac-can/PCBUSB-Library/tree/c9a2a1c40929f9a07b3e0a691de502863cab6559/Binaries/Universal_64)及[授权条款](https://github.com/mac-can/PCBUSB-Library/blob/c9a2a1c40929f9a07b3e0a691de502863cab6559/LICENSE)。应用不附带或自动安装该库。
+- 在 Mac 上下载 [0.13.1 官方压缩包](https://github.com/mac-can/PCBUSB-Library/releases/download/v0.13.1/macOS_Library_for_PCANUSB_v0.13.1.tar.gz)，使用终端命令 `shasum -a 256 ~/Downloads/macOS_Library_for_PCANUSB_v0.13.1.tar.gz` 核对摘要，应为 `96bf5c4e5546e664cbd3ff0d99aa4704f23b2267d6393017ca130920519d6af4`。同意许可后，按[安装说明](https://github.com/mac-can/PCBUSB-Library/blob/c9a2a1c40929f9a07b3e0a691de502863cab6559/Binaries/Universal_64/install.txt)解压并运行其中的安装脚本。官方脚本需要管理员权限，会更新 `/usr/local/lib/libPCBUSB.dylib`，已有旧版时先确认影响。日常运行上位机不需要管理员权限。
 - 重新启动程序，检查 PCAN 库。默认通道 `PCAN_USBBUS1`。确认台架固定、独立断电措施和电气连接后，才使用「雷达 USB + PCAN-USB · 主动会话」。只在发现雷达对端后发送位置周期报文并转发 CAN 遥测。不会自动设置转速或使能。PCAN 发送结果只表示交给驱动。关闭窗口不等于硬件断电。
 - 若无线模块能枚举但无点，分别检查芯片识别、AP 状态、对端关联、40204 回波及校验。请勿将“能启动 App”当作通电或控制验收。此版本仅适合固定台架测试。
 
